@@ -42,10 +42,14 @@ package geparser
    be visible for the user.
 */
 import (
+	"bytes"
+	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,6 +59,25 @@ import (
 // cacheValidity is how long a cached qstat result is handed out before
 // a new qstat call is made.
 const cacheValidity = 5 * time.Second
+
+// qstatTimeout bounds every qstat call. Without a reachable qmaster qstat
+// keeps retrying instead of failing. It is a variable for the tests.
+var qstatTimeout = 60 * time.Second
+
+// isoTimeLayout is the time stamp format of qstat -xml in Open Cluster
+// Scheduler 9.x. The time is printed in the local time zone of the host
+// qstat runs on and carries no zone information.
+const isoTimeLayout = "2006-01-02T15:04:05.999999999"
+
+// Bits of JB_type, see source/libs/sgeobj/sge_job.h of Open Cluster
+// Scheduler. Open Cluster Scheduler 9.x reports the job type only in
+// JB_type, older Grid Engine versions also in dedicated elements.
+const (
+	jobTypeImmediate = 0x01
+	jobTypeBinary    = 0x40
+	jobTypeArray     = 0x80
+	jobTypeNoShell   = 0x100
+)
 
 // cachedJobStatus is shared by all callers of GetJobStatus, which are
 // typically one goroutine per observed job, hence the mutex. Entries are
@@ -108,6 +131,22 @@ func Unix(value, unused int64) time.Time {
 	}
 	// Sun Grid Engine uses seconds since Epoch
 	return time.Unix(value, 0)
+}
+
+// parseTime converts a time stamp of the qstat -xml output into Go time.
+// Up to Univa Grid Engine 8.x it is an integer (seconds, milliseconds or
+// microseconds since Epoch, see Unix), Open Cluster Scheduler 9.x prints
+// an ISO 8601 date without time zone. Empty or unknown values give the
+// Epoch, which is what the integer value 0 gives.
+func parseTime(value string) time.Time {
+	value = strings.TrimSpace(value)
+	if i, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return Unix(i, 0)
+	}
+	if t, err := time.ParseInLocation(isoTimeLayout, value, time.Local); err == nil {
+		return t
+	}
+	return Unix(0, 0)
 }
 
 // JBEnvElem is a Grid Engine internal datatype
@@ -209,8 +248,10 @@ type JBJaSublist struct {
 	JATtasknumber int `xml:"JAT_task_number"`
 	// JATscaledusagelist is Grid Engine internal data
 	JATscaledusagelist JATScaledUsageList `xml:"JAT_scaled_usage_list"`
-	// JATstarttime is Grid Engine internal data
-	JATstarttime int64 `xml:"JAT_start_time"`
+	// JATstarttime is Grid Engine internal data. It is an integer time
+	// stamp up to Univa Grid Engine 8.x and an ISO 8601 date in Open
+	// Cluster Scheduler 9.x, see parseTime.
+	JATstarttime string `xml:"JAT_start_time"`
 	// JATgranteddestinidentifierlist is Grid Engine internal data
 	JATgranteddestinidentifierlist JATGDIL `xml:"JAT_granted_destin_identifier_list"`
 }
@@ -280,6 +321,9 @@ type MRElement struct {
 type JBMailList struct {
 	// MailElement is Grid Engine internal data
 	MailElement []MRElement `xml:"element"`
+	// MailElement9 is Grid Engine internal data. Open Cluster Scheduler
+	// 9.x uses this element name for addresses given with -M.
+	MailElement9 []MRElement `xml:"mail_list"`
 }
 
 // JBHard is a Grid Engine internal datatype
@@ -287,6 +331,23 @@ type JBMailList struct {
 type JBHard struct {
 	// HardResourceRequest is Grid Engine internal data
 	HardResourceRequest []HardElement `xml:"element"`
+}
+
+// JBRequestSetList is a Grid Engine internal datatype. Open Cluster
+// Scheduler 9.x keeps the resource requests in request sets, one per
+// scope (global, master, slave) instead of JB_hard_resource_list.
+type JBRequestSetList struct {
+	// RequestSets is Grid Engine internal data
+	RequestSets []JRSElement `xml:"ulong_sublist"`
+}
+
+// JRSElement is a Grid Engine internal datatype
+// one request set of Open Cluster Scheduler 9.x
+type JRSElement struct {
+	// Scope is Grid Engine internal data (0 is the global scope)
+	Scope int `xml:"JRS_scope"`
+	// HardResourceRequest is Grid Engine internal data
+	HardResourceRequest []HardElement `xml:"JRS_hard_resource_list>qstat_l_requests"`
 }
 
 // HardElement is a Grid Engine internal datatype
@@ -318,6 +379,8 @@ type RangeElement struct {
 type JBPERange struct {
 	// Range is Grid Engine internal data
 	Range RangeElement `xml:"element"`
+	// Range9 is Grid Engine internal data (Open Cluster Scheduler 9.x)
+	Range9 RangeElement `xml:"ranges"`
 }
 
 // Element is a Grid Engine internal datatype
@@ -356,10 +419,10 @@ type Element struct {
 	JbScriptFile string `xml:"JB_script_file"`
 	// JbJaTasks is Grid Engine internal data
 	JbJaTasks JBJaTasks `xml:"JB_ja_tasks"`
-	// JbDeadline is Grid Engine internal data
-	JbDeadline int64 `xml:"JB_deadline"`
-	// JbExecutionTime is Grid Engine internal data
-	JbExecutionTime int64 `xml:"JB_execution_time"`
+	// JbDeadline is Grid Engine internal data, see parseTime
+	JbDeadline string `xml:"JB_deadline"`
+	// JbExecutionTime is Grid Engine internal data, see parseTime
+	JbExecutionTime string `xml:"JB_execution_time"`
 	// JbCheckpointAttr is Grid Engine internal data
 	JbCheckpointAttr string `xml:"JB_checkpoint_attr"`
 	// JbCheckpointIntvl is Grid Engine internal data
@@ -384,6 +447,9 @@ type Element struct {
 	JbHardWallclockGmt int `xml:"JB_hard_wallclock_gmt"`
 	// JbHardResourceRequest is Grid Engine internal data
 	JbHardResourceRequest JBHard `xml:"JB_hard_resource_list"`
+	// JbRequestSetList is Grid Engine internal data (Open Cluster
+	// Scheduler 9.x)
+	JbRequestSetList JBRequestSetList `xml:"JB_request_set_list"`
 	// JbOverrideTickets is Grid Engine internal data
 	JbOverrideTickets int `xml:"JB_override_tickets"`
 	// JbVersion is Grid Engine internal data
@@ -477,8 +543,11 @@ type QstatJobInfoList struct {
 	// XMLName is Grid Engine internal data
 	XMLName xml.Name `xml:"job_info"`
 	// JobList is Grid Engine internal data
-	// contains queue_info and job_info
+	// contains the jobs listed in queue_info (running jobs)
 	JobList []QstatJob `xml:"queue_info>job_list"`
+	// PendingJobList is Grid Engine internal data
+	// contains the jobs listed in job_info (pending jobs)
+	PendingJobList []QstatJob `xml:"job_info>job_list"`
 }
 
 // -----------------------------------------------
@@ -502,7 +571,7 @@ func GetExecFileName(v *InternalJobStatus) string {
 
 // GetJobArgs returns the arguments of the remote command.
 func GetJobArgs(v *InternalJobStatus) []string {
-	args := make([]string, len(v.Jobinf.Element.JbJobArgs.JBjobArgs))
+	args := make([]string, 0, len(v.Jobinf.Element.JbJobArgs.JBjobArgs))
 	for _, i := range v.Jobinf.Element.JbJobArgs.JBjobArgs {
 		args = append(args, i.STname)
 	}
@@ -562,7 +631,7 @@ func GetAccount(v *InternalJobStatus) string {
 
 // IsImmediate returns if the job is tried to by scheduled just once.
 func IsImmediate(v *InternalJobStatus) bool {
-	return v.Jobinf.Element.JbIsImmediate
+	return v.Jobinf.Element.JbIsImmediate || v.Jobinf.Element.JbType&jobTypeImmediate != 0
 }
 
 // IsReservation returns if the job had a reservation requested.
@@ -572,17 +641,17 @@ func IsReservation(v *InternalJobStatus) bool {
 
 // IsBinary returns if the job is a binary or not.
 func IsBinary(v *InternalJobStatus) bool {
-	return v.Jobinf.Element.JbIsBinary
+	return v.Jobinf.Element.JbIsBinary || v.Jobinf.Element.JbType&jobTypeBinary != 0
 }
 
 // IsNoShell returns if the job should be started without a starter shell.
 func IsNoShell(v *InternalJobStatus) bool {
-	return v.Jobinf.Element.JbNoShell
+	return v.Jobinf.Element.JbNoShell || v.Jobinf.Element.JbType&jobTypeNoShell != 0
 }
 
 // IsArray returns if the job is a job array.
 func IsArray(v *InternalJobStatus) bool {
-	return v.Jobinf.Element.JbIsArray
+	return v.Jobinf.Element.JbIsArray || v.Jobinf.Element.JbType&jobTypeArray != 0
 }
 
 // IsMergeStderr returns if the stdout and stderr streams are merged by
@@ -594,13 +663,13 @@ func IsMergeStderr(v *InternalJobStatus) bool {
 // GetMbind returns the memory binding requested by the job.
 func GetMbind(v *InternalJobStatus) string {
 	switch v.Jobinf.Element.JbMbind {
-	case '1':
+	case 1:
 		return "no_bind"
-	case '2':
+	case 2:
 		return "cores"
-	case '3':
+	case 3:
 		return "cores:strict"
-	case '4':
+	case 4:
 		return "round_robin"
 	}
 	return "no_bind"
@@ -608,19 +677,12 @@ func GetMbind(v *InternalJobStatus) string {
 
 // GetSubmissionTime returns when the job was submitted.
 func GetSubmissionTime(v *InternalJobStatus) time.Time {
-	submissionTime := v.Jobinf.Element.JbSubmissionTime
-	st, _ := strconv.Atoi(submissionTime)
-
-	// Open Cluster Scheduler has 6 digits more, hence
-	// check if the submission time value is higher than
-	// that value.
-
-	return Unix((int64)(st), 0)
+	return parseTime(v.Jobinf.Element.JbSubmissionTime)
 }
 
 // GetExecutionTime returns how long the job was running.
 func GetExecutionTime(v *InternalJobStatus) time.Time {
-	return Unix(v.Jobinf.Element.JbExecutionTime, 0)
+	return parseTime(v.Jobinf.Element.JbExecutionTime)
 }
 
 // GetStartTime returns when the first task of the job was started.
@@ -628,33 +690,29 @@ func GetStartTime(v *InternalJobStatus) time.Time {
 	return GetTaskStartTime(v, 0)
 }
 
-// GetTaskStartTime returns the start time of specific task of the
-// job
-func GetTaskStartTime(v *InternalJobStatus, taskID int) time.Time {
-	// 8.1
-	size := len(v.Jobinf.Element.JbJaTasks.JaTaskSublist)
-	// 8.2. compatibility
-	size82 := len(v.Jobinf.Element.JbJaTasks.JaTaskSublist82)
+// taskList returns the array task list of the job. Only one of the two
+// element names is used by a given Grid Engine version.
+func taskList(v *InternalJobStatus) []JBJaSublist {
+	if len(v.Jobinf.Element.JbJaTasks.JaTaskSublist) > 0 {
+		return v.Jobinf.Element.JbJaTasks.JaTaskSublist
+	}
+	return v.Jobinf.Element.JbJaTasks.JaTaskSublist82
+}
 
-	// one of both is 0 and the other is not
-	if taskID >= (size+size82) || taskID < 0 {
-		// error taskId not in range
+// GetTaskStartTime returns the start time of specific task of the
+// job. taskID is the zero based position in the list of started
+// tasks, not the array task number.
+func GetTaskStartTime(v *InternalJobStatus, taskID int) time.Time {
+	tasks := taskList(v)
+	if taskID < 0 || taskID >= len(tasks) {
 		return Unix(0, 0)
 	}
-	// only sublist or sublist82 is set by the XML parser
-	var startTime int64
-	if size > size82 {
-		startTime = v.Jobinf.Element.JbJaTasks.JaTaskSublist[taskID].JATstarttime
-	} else {
-		startTime = v.Jobinf.Element.JbJaTasks.JaTaskSublist82[taskID].JATstarttime
-	}
-
-	return Unix(startTime, 0)
+	return parseTime(tasks[taskID].JATstarttime)
 }
 
 // GetDeadline returns the deadline time to be scheduled set for the job.
 func GetDeadline(v *InternalJobStatus) time.Time {
-	return Unix(v.Jobinf.Element.JbDeadline, 0)
+	return parseTime(v.Jobinf.Element.JbDeadline)
 }
 
 // GetJobClassName returns the name of the requested job class for the job.
@@ -665,10 +723,13 @@ func GetJobClassName(v *InternalJobStatus) string {
 // GetMailingAdresses returns all mailing addresses which are informed when
 // the state of the job is changing.
 func GetMailingAdresses(v *InternalJobStatus) []string {
-	list := make([]string, 1)
-	for _, el := range v.Jobinf.Element.JbMailList.MailElement {
-		address := fmt.Sprintf("%s@%s", el.User, el.Host)
-		list = append(list, address)
+	mailList := v.Jobinf.Element.JbMailList
+	list := make([]string, 0, len(mailList.MailElement)+len(mailList.MailElement9))
+	for _, el := range mailList.MailElement {
+		list = append(list, fmt.Sprintf("%s@%s", el.User, el.Host))
+	}
+	for _, el := range mailList.MailElement9 {
+		list = append(list, fmt.Sprintf("%s@%s", el.User, el.Host))
 	}
 	return list
 }
@@ -680,47 +741,69 @@ func GetParallelEnvironmentRequest(v *InternalJobStatus) string {
 	return v.Jobinf.Element.JbPe
 }
 
+// peRange returns the slot range of the parallel environment request,
+// whichever of the two element names the scheduler used.
+func peRange(v *InternalJobStatus) RangeElement {
+	if r := v.Jobinf.Element.JbPeRange.Range9; r != (RangeElement{}) {
+		return r
+	}
+	return v.Jobinf.Element.JbPeRange.Range
+}
+
 // GetParallelEnvironmentMin returns the amount of slots the parallel
 // application requires.
 func GetParallelEnvironmentMin(v *InternalJobStatus) int64 {
-	return v.Jobinf.Element.JbPeRange.Range.RnMin
+	return peRange(v).RnMin
 }
 
 // GetParallelEnvironmentMax returns the amount of slots the parallel
 // jobs wants at maximum.
 func GetParallelEnvironmentMax(v *InternalJobStatus) int64 {
-	return v.Jobinf.Element.JbPeRange.Range.RnMax
+	return peRange(v).RnMax
 }
 
 // GetParallelEnvironmentStep returns the step size for searching
 // between the minimum and max. amount of slots a job can use.
 func GetParallelEnvironmentStep(v *InternalJobStatus) int64 {
-	return v.Jobinf.Element.JbPeRange.Range.RnStep
+	return peRange(v).RnStep
 }
 
 // GetUsageList returns the usage lists (resource[0] has value value[0])
+// of the task at the zero based position task in the list of started
+// tasks.
 func GetUsageList(v *InternalJobStatus, task int) (resource []string, value []string) {
-	if len(v.Jobinf.Element.JbJaTasks.JaTaskSublist) > task {
-		var scaled []JATScaledElements
-		if len(v.Jobinf.Element.JbJaTasks.JaTaskSublist[task].JATscaledusagelist.JATscaled) <= 0 {
-			scaled = v.Jobinf.Element.JbJaTasks.JaTaskSublist[task].JATscaledusagelist.JATscaled82
-		} else {
-			scaled = v.Jobinf.Element.JbJaTasks.JaTaskSublist[task].JATscaledusagelist.JATscaled
-		}
-		for _, v := range scaled {
-			resource = append(resource, v.UAname)
-			value = append(value, v.UAvalue)
-		}
+	tasks := taskList(v)
+	if task < 0 || task >= len(tasks) {
+		return nil, nil
+	}
+	scaled := tasks[task].JATscaledusagelist.JATscaled
+	if len(scaled) == 0 {
+		scaled = tasks[task].JATscaledusagelist.JATscaled82
+	}
+	for _, v := range scaled {
+		resource = append(resource, v.UAname)
+		value = append(value, v.UAvalue)
 	}
 	return resource, value
 }
 
 // GetHardRequests pairs of name and value from hard resource requests
-// (-hard -l mem=1G) -> "mem" "1G
+// (-hard -l mem=1G) -> "mem" "1G". For Open Cluster Scheduler 9.x these
+// are the requests of the global scope, requests limited to the master
+// or slave tasks (-scope) are not returned.
 func GetHardRequests(v *InternalJobStatus) (nm []string, val []string) {
-	for _, name := range v.Jobinf.Element.JbHardResourceRequest.HardResourceRequest {
-		nm = append(nm, name.Name)
-		val = append(val, name.StringVal)
+	for _, request := range v.Jobinf.Element.JbHardResourceRequest.HardResourceRequest {
+		nm = append(nm, request.Name)
+		val = append(val, request.StringVal)
+	}
+	for _, requestSet := range v.Jobinf.Element.JbRequestSetList.RequestSets {
+		if requestSet.Scope != 0 {
+			continue
+		}
+		for _, request := range requestSet.HardResourceRequest {
+			nm = append(nm, request.Name)
+			val = append(val, request.StringVal)
+		}
 	}
 	return nm, val
 }
@@ -732,25 +815,17 @@ func GetTaskCount(v *InternalJobStatus) int {
 	return len(taskList) + len(taskList82)
 }
 
-// GetGDIL returns an array of granted destination identifiers
+// GetGDIL returns an array of granted destination identifiers of the task
+// at the zero based position task in the list of started tasks.
 func GetGDIL(v *InternalJobStatus, task int) *[]GDIL {
-	var taskList []JBJaSublist
-
-	taskList = v.Jobinf.Element.JbJaTasks.JaTaskSublist
-	taskListSize := len(taskList)
-	if taskListSize <= 0 {
-		taskList = v.Jobinf.Element.JbJaTasks.JaTaskSublist82
-		taskListSize = len(taskList)
-	}
-
-	if task < 0 || task >= taskListSize {
-		// err
+	tasks := taskList(v)
+	if task < 0 || task >= len(tasks) {
 		return nil
 	}
 
-	gdil := make([]GDIL, len(taskList[task].JATgranteddestinidentifierlist.GdilElement))
+	gdil := make([]GDIL, len(tasks[task].JATgranteddestinidentifierlist.GdilElement))
 
-	for i, gdi := range taskList[task].JATgranteddestinidentifierlist.GdilElement {
+	for i, gdi := range tasks[task].JATgranteddestinidentifierlist.GdilElement {
 		gdil[i].FunctionalTicket = gdi.JGfticket
 		gdil[i].OverrideTicket = gdi.JGoticket
 		gdil[i].QueueName = gdi.JGqname
@@ -762,24 +837,59 @@ func GetGDIL(v *InternalJobStatus, task int) *[]GDIL {
 	return &gdil
 }
 
-// parseXML parses the qstat -j -xml output and fills
-// the InternalJobStatus struct
-func parseXML(xmlOutput []byte) (ijs InternalJobStatus, err error) {
-	err2 := xml.Unmarshal(xmlOutput, &ijs)
+// sanitizeXML makes qstat output readable for encoding/xml. qstat copies
+// job names, arguments and environment values unchanged into the document,
+// so invalid UTF-8 or a control character in one of them would make the
+// whole document unreadable; both are replaced by "?". Open Cluster
+// Scheduler 9.0 also writes "%lt;" instead of "&lt;" for "<", which is
+// repaired here.
+func sanitizeXML(doc []byte) []byte {
+	doc = bytes.ToValidUTF8(doc, []byte("?"))
+	doc = bytes.ReplaceAll(doc, []byte("%lt;"), []byte("&lt;"))
+	return bytes.Map(func(r rune) rune {
+		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+			return '?'
+		}
+		return r
+	}, doc)
+}
 
-	if err2 != nil {
-		//fmt.Println(err2)
-		return ijs, fmt.Errorf("XML unmarshall error")
+// rootElement returns the name of the first element of the document.
+func rootElement(doc []byte) string {
+	decoder := xml.NewDecoder(bytes.NewReader(doc))
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return ""
+		}
+		if start, ok := token.(xml.StartElement); ok {
+			return start.Name.Local
+		}
+	}
+}
+
+// parseXML parses the qstat -j -xml output and fills
+// the InternalJobStatus struct. A job unknown to the scheduler is
+// reported with a drmaa.InvalidJob error.
+func parseXML(xmlOutput []byte) (ijs InternalJobStatus, err error) {
+	xmlOutput = sanitizeXML(xmlOutput)
+	// Open Cluster Scheduler 9.x answers with an unknown_jobs document
+	// and exit code 0 when the job does not exist (anymore).
+	if rootElement(xmlOutput) == "unknown_jobs" {
+		ce := makeError("Job is unknown to the cluster scheduler.", drmaa.InvalidJob)
+		return ijs, &ce
+	}
+	if err := xml.Unmarshal(xmlOutput, &ijs); err != nil {
+		return ijs, fmt.Errorf("XML unmarshall error: %w", err)
 	}
 	return ijs, nil
 }
 
-// parseQstatXML parses the qstat -j -xml output and fills
+// parseQstatXML parses the qstat -xml output and fills
 // the QstatJobInfoList struct
 func parseQstatXML(xmlOutput []byte) (qjl QstatJobInfoList, err error) {
-	err2 := xml.Unmarshal(xmlOutput, &qjl)
-	if err2 != nil {
-		return qjl, fmt.Errorf("XML unmarshall error")
+	if err := xml.Unmarshal(sanitizeXML(xmlOutput), &qjl); err != nil {
+		return qjl, fmt.Errorf("XML unmarshall error: %w", err)
 	}
 	return qjl, nil
 }
@@ -792,11 +902,58 @@ func makeError(msg string, id drmaa.ErrorID) drmaa.Error {
 	return ce
 }
 
-// GetJobStatusByID makes a qstat -xml -j jobID call and returns
-// the pared result.
-func GetJobStatusByID(jobID string) (ijs InternalJobStatus, err error) {
-	cmd := exec.Command("qstat", "-xml", "-j", jobID)
+// isDigits returns true if s is not empty and contains only 0-9.
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// jobNumber returns the job number of a job ID. DRMAA returns the IDs of
+// array job tasks as "<job>.<task>", which qstat -j of Open Cluster
+// Scheduler 9.1 does not accept, and qstat -j shows all tasks of the job
+// anyway. Any other form than "<digits>" or "<digits>.<digits>" is
+// rejected, so that no option, job list or pattern reaches qstat.
+func jobNumber(jobID string) (string, error) {
+	job, task, hasTask := strings.Cut(jobID, ".")
+	if !isDigits(job) || (hasTask && !isDigits(task)) {
+		ce := makeError(fmt.Sprintf("Invalid job ID %q.", jobID), drmaa.InvalidArgument)
+		return "", &ce
+	}
+	return job, nil
+}
+
+// runQstat executes qstat with the given arguments and returns its
+// standard output. The call fails after qstatTimeout.
+func runQstat(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), qstatTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "qstat", args...)
+	// Do not wait for processes qstat may have left running which keep
+	// the output pipe open.
+	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("qstat did not finish within %s", qstatTimeout)
+	}
+	return out, err
+}
+
+// GetJobStatusByID makes a qstat -xml -j jobID call and returns
+// the pared result. For an array task ID ("<job>.<task>") the
+// result contains all tasks of the job.
+func GetJobStatusByID(jobID string) (ijs InternalJobStatus, err error) {
+	job, err := jobNumber(jobID)
+	if err != nil {
+		return ijs, err
+	}
+	out, err := runQstat("-xml", "-j", job)
 	if err != nil {
 		return ijs, err
 	}
@@ -818,12 +975,16 @@ func GetJobStatus(s *drmaa.Session, jobID string) (ijs InternalJobStatus, er err
 		return ijs, &err2
 	}
 
-	cjs, found := getValidJobStatusFromCache(jobID)
+	// all tasks of an array job share one qstat result
+	job, err := jobNumber(jobID)
+	if err != nil {
+		return ijs, err
+	}
+
+	cjs, found := getValidJobStatusFromCache(job)
 	if found == false {
 		/* job is not cached yet or outdated - we need to fetch it */
-		//qstat := fmt.Sprint("-xml -j ", jobId)
-		cmd := exec.Command("qstat", "-xml", "-j", jobID)
-		out, err := cmd.Output()
+		out, err := runQstat("-xml", "-j", job)
 		if err != nil {
 			ce := makeError(fmt.Sprintf("Could not execute qstat: %s", err),
 				drmaa.InternalError)
@@ -832,13 +993,17 @@ func GetJobStatus(s *drmaa.Session, jobID string) (ijs InternalJobStatus, er err
 
 		js, err := parseXML(out)
 		if err != nil {
+			var drmaaErr *drmaa.Error
+			if errors.As(err, &drmaaErr) {
+				return ijs, err
+			}
 			ce := makeError(fmt.Sprintf("Could not parse XML output of qstat: %s", err),
 				drmaa.InternalError)
 			return ijs, &ce
 		}
 
 		// Cache job status
-		storeJobStatusInCache(jobID, js)
+		storeJobStatusInCache(job, js)
 		return js, nil
 	}
 	// return cached job status
@@ -853,11 +1018,11 @@ type jobStatusCache struct {
 	jobStatus  InternalJobStatus
 }
 
-// GetClusterJobsStatus returns all running jobs of a particular user by
-// executing and parsing the qstat -xml output.
+// GetClusterJobsStatus returns the running and pending jobs qstat -xml
+// lists (by default the jobs of the calling user) by executing and
+// parsing the qstat -xml output.
 func GetClusterJobsStatus() (ijs QstatJobInfoList, er error) {
-	cmd := exec.Command("qstat", "-xml")
-	out, err := cmd.Output()
+	out, err := runQstat("-xml")
 	if err != nil {
 		ce := makeError(fmt.Sprintf("Could not execute qstat: %s", err),
 			drmaa.InternalError)

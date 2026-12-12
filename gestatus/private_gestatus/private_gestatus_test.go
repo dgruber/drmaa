@@ -28,12 +28,18 @@
 package geparser
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/dgruber/drmaa"
 )
 
 // A library must never terminate the process of its caller. The functions
@@ -191,5 +197,401 @@ func TestJobStatusCacheExpiry(t *testing.T) {
 	}
 	if _, found := getValidJobStatusFromCache("neverstored"); found {
 		t.Errorf("An entry which was never stored is reported as a cache hit.")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// qstat -xml parsing. The documents in testdata/<version> are unmodified
+// qstat -xml output of Open Cluster Scheduler 9.0.14 and 9.1.8; the file
+// names say how the job was submitted (see JB_submission_command_line).
+// ---------------------------------------------------------------------------
+
+// ocsVersions are the Open Cluster Scheduler versions in testdata.
+var ocsVersions = []string{"9.0.14", "9.1.8"}
+
+func readFixture(t *testing.T, version, name string) []byte {
+	t.Helper()
+	doc, err := os.ReadFile(filepath.Join("testdata", version, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return doc
+}
+
+func parseFixture(t *testing.T, version, name string) InternalJobStatus {
+	t.Helper()
+	ijs, err := parseXML(readFixture(t, version, name))
+	if err != nil {
+		t.Fatalf("%s/%s: %v", version, name, err)
+	}
+	return ijs
+}
+
+// localTime parses an ISO time stamp of the fixtures like qstat meant it.
+func localTime(t *testing.T, value string) time.Time {
+	t.Helper()
+	ts, err := time.ParseInLocation(isoTimeLayout, value, time.Local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ts
+}
+
+func expectStrings(t *testing.T, what string, got, want []string) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("%s: got %q, want %q", what, got, want)
+	}
+}
+
+func TestParseXMLAcceptsAllJobFixtures(t *testing.T) {
+	for _, version := range ocsVersions {
+		files, err := filepath.Glob(filepath.Join("testdata", version, "job_*.xml"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("no fixtures for %s: %v", version, err)
+		}
+		for _, file := range files {
+			parseFixture(t, version, filepath.Base(file))
+		}
+	}
+}
+
+func TestParseXMLScriptJobWithMailAndHardRequests(t *testing.T) {
+	expected := map[string]struct {
+		number     int64
+		submission string
+		start      string
+		queue      string
+	}{
+		"9.0.14": {19, "2026-12-11T07:55:12.338395", "2026-12-11T07:55:12.339952", "all.q@drmaarev-9014"},
+		"9.1.8":  {18, "2026-12-11T07:54:52.088212", "2026-12-11T07:54:52.089697", "all.q@drmaarev-918"},
+	}
+	for _, version := range ocsVersions {
+		want := expected[version]
+		v := parseFixture(t, version, "job_script_mail_hardreq.xml")
+
+		if GetJobNumber(&v) != want.number || GetJobName(&v) != "binjob" {
+			t.Errorf("%s: job %d %q", version, GetJobNumber(&v), GetJobName(&v))
+		}
+		if GetScriptFile(&v) != "/tmp/job.sh" || GetAccount(&v) != "myacct" || !IsMergeStderr(&v) {
+			t.Errorf("%s: script %q account %q merge %v", version,
+				GetScriptFile(&v), GetAccount(&v), IsMergeStderr(&v))
+		}
+		expectStrings(t, version+" args", GetJobArgs(&v), []string{"arg one", "two"})
+		expectStrings(t, version+" mail", GetMailingAdresses(&v), []string{"a@x.org", "b@y.org"})
+
+		names, values := GetHardRequests(&v)
+		expectStrings(t, version+" hard request names", names, []string{"h_rt"})
+		expectStrings(t, version+" hard request values", values, []string{"3600"})
+
+		if got := GetSubmissionTime(&v); !got.Equal(localTime(t, want.submission)) {
+			t.Errorf("%s: submission time %v", version, got)
+		}
+		if got := GetStartTime(&v); !got.Equal(localTime(t, want.start)) {
+			t.Errorf("%s: start time %v", version, got)
+		}
+		if got := GetDeadline(&v); got.Unix() != 0 {
+			t.Errorf("%s: deadline %v, want Epoch", version, got)
+		}
+		if GetTaskCount(&v) != 1 {
+			t.Errorf("%s: task count %d", version, GetTaskCount(&v))
+		}
+
+		resources, usage := GetUsageList(&v, 0)
+		if len(resources) == 0 || len(resources) != len(usage) || resources[0] != "wallclock" {
+			t.Errorf("%s: usage %q %q", version, resources, usage)
+		}
+
+		gdil := GetGDIL(&v, 0)
+		if gdil == nil || len(*gdil) != 1 || (*gdil)[0].QueueName != want.queue || (*gdil)[0].Slots != 1 {
+			t.Errorf("%s: gdil %+v", version, gdil)
+		}
+		if IsBinary(&v) || IsArray(&v) || IsImmediate(&v) || IsNoShell(&v) {
+			t.Errorf("%s: script job has binary/array/immediate/no shell flag", version)
+		}
+	}
+}
+
+func TestParseXMLDefaultMailAddress(t *testing.T) {
+	for _, version := range ocsVersions {
+		v := parseFixture(t, version, "job_pe_range.xml")
+		mail := GetMailingAdresses(&v)
+		if len(mail) != 1 || !strings.HasPrefix(mail[0], "root@") {
+			t.Errorf("%s: mail %q, want the job owner only", version, mail)
+		}
+	}
+}
+
+func TestParseXMLParallelEnvironmentRange(t *testing.T) {
+	for _, version := range ocsVersions {
+		v := parseFixture(t, version, "job_pe_range.xml")
+		if GetParallelEnvironmentRequest(&v) != "make" ||
+			GetParallelEnvironmentMin(&v) != 2 ||
+			GetParallelEnvironmentMax(&v) != 4 ||
+			GetParallelEnvironmentStep(&v) != 1 {
+			t.Errorf("%s: pe %q %d-%d step %d", version, GetParallelEnvironmentRequest(&v),
+				GetParallelEnvironmentMin(&v), GetParallelEnvironmentMax(&v),
+				GetParallelEnvironmentStep(&v))
+		}
+	}
+}
+
+func TestParseXMLJobTypeFlags(t *testing.T) {
+	tests := []struct {
+		fixture                           string
+		binary, noShell, array, immediate bool
+	}{
+		{"job_binary_noshell.xml", true, true, false, false},
+		{"job_immediate.xml", true, false, false, true},
+		{"job_array_3_tasks.xml", true, false, true, false},
+		{"job_script_mail_hardreq.xml", false, false, false, false},
+	}
+	for _, version := range ocsVersions {
+		for _, tc := range tests {
+			v := parseFixture(t, version, tc.fixture)
+			if IsBinary(&v) != tc.binary || IsNoShell(&v) != tc.noShell ||
+				IsArray(&v) != tc.array || IsImmediate(&v) != tc.immediate {
+				t.Errorf("%s/%s: binary %v no shell %v array %v immediate %v", version, tc.fixture,
+					IsBinary(&v), IsNoShell(&v), IsArray(&v), IsImmediate(&v))
+			}
+		}
+	}
+}
+
+func TestParseXMLArrayJobTasks(t *testing.T) {
+	lastStart := map[string]string{
+		"9.0.14": "2026-12-11T07:52:51.425387",
+		"9.1.8":  "2026-12-11T07:52:51.266798",
+	}
+	for _, version := range ocsVersions {
+		v := parseFixture(t, version, "job_array_3_tasks.xml")
+		if GetTaskCount(&v) != 3 {
+			t.Fatalf("%s: task count %d", version, GetTaskCount(&v))
+		}
+		if got := GetTaskStartTime(&v, 2); !got.Equal(localTime(t, lastStart[version])) {
+			t.Errorf("%s: start of the third task %v", version, got)
+		}
+		for _, outside := range []int{-1, 3} {
+			if GetTaskStartTime(&v, outside).Unix() != 0 || GetGDIL(&v, outside) != nil {
+				t.Errorf("%s: task position %d must give nothing", version, outside)
+			}
+			if resources, _ := GetUsageList(&v, outside); resources != nil {
+				t.Errorf("%s: usage of task position %d: %q", version, outside, resources)
+			}
+		}
+		if gdil := GetGDIL(&v, 2); gdil == nil || len(*gdil) != 1 {
+			t.Errorf("%s: gdil of the third task %+v", version, gdil)
+		}
+	}
+}
+
+func TestParseXMLPendingJobs(t *testing.T) {
+	for _, version := range ocsVersions {
+		v := parseFixture(t, version, "job_pending_hold.xml")
+		if GetTaskCount(&v) != 0 || GetStartTime(&v).Unix() != 0 || GetGDIL(&v, 0) != nil {
+			t.Errorf("%s: pending job has started tasks", version)
+		}
+		if GetSubmissionTime(&v).Year() != 2026 {
+			t.Errorf("%s: submission time %v", version, GetSubmissionTime(&v))
+		}
+
+		v = parseFixture(t, version, "job_pending_start_at.xml")
+		if got := GetExecutionTime(&v); !got.Equal(localTime(t, "2030-12-24T12:00:00")) {
+			t.Errorf("%s: requested start time (-a) %v", version, got)
+		}
+	}
+}
+
+func TestParseXMLSpecialCharacters(t *testing.T) {
+	for _, version := range ocsVersions {
+		v := parseFixture(t, version, "job_special_chars.xml")
+		if GetJobName(&v) != "a<b>&c" {
+			t.Errorf("%s: job name %q", version, GetJobName(&v))
+		}
+		args := GetJobArgs(&v)
+		if len(args) < 2 || args[0] != `<x>&"q"` || args[1] != "umlaut-\u00e4" {
+			t.Errorf("%s: args %q", version, args)
+		}
+	}
+}
+
+func TestParseXMLUnknownJob(t *testing.T) {
+	fixtures := map[string][]string{
+		"9.0.14": {"unknown.xml"},
+		// 9.1.8 does not accept "<job>.<task>" with qstat -j
+		"9.1.8": {"unknown.xml", "job4_1.xml"},
+	}
+	for _, version := range ocsVersions {
+		for _, fixture := range fixtures[version] {
+			_, err := parseXML(readFixture(t, version, fixture))
+			var drmaaErr *drmaa.Error
+			if !errors.As(err, &drmaaErr) || drmaaErr.ID != drmaa.InvalidJob {
+				t.Errorf("%s/%s: got %v, want an InvalidJob error", version, fixture, err)
+			}
+		}
+	}
+}
+
+func TestParseXMLReportsUnderlyingError(t *testing.T) {
+	_, err := parseXML([]byte("<detailed_job_info><djob_info><element>" +
+		"<JB_job_number>no number</JB_job_number></element></djob_info></detailed_job_info>"))
+	if err == nil || errors.Unwrap(err) == nil || !strings.Contains(err.Error(), "no number") {
+		t.Errorf("got %v, want the wrapped unmarshal error", err)
+	}
+}
+
+func TestParseXMLToleratesControlCharactersAndInvalidUTF8(t *testing.T) {
+	doc := string(readFixture(t, "9.1.8", "job_script_mail_hardreq.xml"))
+	doc = strings.Replace(doc, "<ST_name>arg one</ST_name>", "<ST_name>arg\x1bone\xff</ST_name>", 1)
+	v, err := parseXML([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectStrings(t, "args", GetJobArgs(&v), []string{"arg?one?", "two"})
+}
+
+func TestParseQstatXMLListsRunningAndPendingJobs(t *testing.T) {
+	pending := map[string]int{"9.0.14": 3, "9.1.8": 2}
+	for _, version := range ocsVersions {
+		qjl, err := parseQstatXML(readFixture(t, version, "qstat.xml"))
+		if err != nil {
+			t.Fatalf("%s: %v", version, err)
+		}
+		if len(qjl.JobList) != 10 || len(qjl.PendingJobList) != pending[version] {
+			t.Errorf("%s: %d running, %d pending", version, len(qjl.JobList), len(qjl.PendingJobList))
+		}
+		for _, job := range qjl.PendingJobList {
+			if job.JBjobnumber == 0 || !strings.Contains(job.State, "qw") {
+				t.Errorf("%s: pending job %+v", version, job)
+			}
+		}
+	}
+}
+
+func TestParseTime(t *testing.T) {
+	tests := []struct {
+		value string
+		want  time.Time
+	}{
+		{"2026-12-11T07:54:52.089697", time.Date(2026, 12, 11, 7, 54, 52, 89697000, time.Local)},
+		{"2030-12-24T12:00:00", time.Date(2030, 12, 24, 12, 0, 0, 0, time.Local)},
+		{"1386075683", time.Unix(1386075683, 0)},
+		{"1386075683000", time.Unix(1386075683, 0)},
+		{"1386075683000123", time.Unix(1386075683, 123000)},
+		{"0", time.Unix(0, 0)},
+		{"", time.Unix(0, 0)},
+		{"yesterday", time.Unix(0, 0)},
+	}
+	for _, tc := range tests {
+		if got := parseTime(tc.value); !got.Equal(tc.want) {
+			t.Errorf("parseTime(%q) = %v, want %v", tc.value, got, tc.want)
+		}
+	}
+}
+
+func TestGetMbind(t *testing.T) {
+	tests := map[int]string{0: "no_bind", 1: "no_bind", 2: "cores", 3: "cores:strict", 4: "round_robin", 99: "no_bind"}
+	for mbind, want := range tests {
+		var v InternalJobStatus
+		v.Jobinf.Element.JbMbind = mbind
+		if got := GetMbind(&v); got != want {
+			t.Errorf("GetMbind(%d) = %q, want %q", mbind, got, want)
+		}
+	}
+}
+
+func TestEmptyListsHaveNoEmptyEntries(t *testing.T) {
+	var v InternalJobStatus
+	if len(GetJobArgs(&v)) != 0 || len(GetMailingAdresses(&v)) != 0 {
+		t.Errorf("args %q mail %q", GetJobArgs(&v), GetMailingAdresses(&v))
+	}
+}
+
+func TestJobNumber(t *testing.T) {
+	valid := map[string]string{"4": "4", "4.1": "4", "123.45": "123"}
+	for id, want := range valid {
+		if got, err := jobNumber(id); err != nil || got != want {
+			t.Errorf("jobNumber(%q) = %q, %v", id, got, err)
+		}
+	}
+	for _, id := range []string{"", "-help", "3,4", "4*", " 4", "4.", ".1", "4.1.2", "4.x", "name"} {
+		_, err := jobNumber(id)
+		var drmaaErr *drmaa.Error
+		if !errors.As(err, &drmaaErr) || drmaaErr.ID != drmaa.InvalidArgument {
+			t.Errorf("jobNumber(%q): got %v, want an InvalidArgument error", id, err)
+		}
+	}
+}
+
+// fakeQstat puts a qstat script first in PATH which writes its arguments
+// to the returned file and then runs body.
+func fakeQstat(t *testing.T, body string) (argsFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	argsFile = filepath.Join(dir, "args")
+	script := "#!/bin/sh\necho \"$@\" > " + argsFile + "\n" + body + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "qstat"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return argsFile
+}
+
+func TestGetJobStatusByIDUsesJobNumberOfTaskID(t *testing.T) {
+	fixture, err := filepath.Abs(filepath.Join("testdata", "9.1.8", "job_array_3_tasks.xml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	argsFile := fakeQstat(t, "cat "+fixture)
+
+	v, err := GetJobStatusByID("4.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if GetTaskCount(&v) != 3 {
+		t.Errorf("task count %d", GetTaskCount(&v))
+	}
+	args, _ := os.ReadFile(argsFile)
+	if strings.TrimSpace(string(args)) != "-xml -j 4" {
+		t.Errorf("qstat called with %q", args)
+	}
+}
+
+func TestGetJobStatusByIDRejectsInvalidIDWithoutCallingQstat(t *testing.T) {
+	argsFile := fakeQstat(t, "exit 0")
+	if _, err := GetJobStatusByID("-help"); err == nil {
+		t.Error("expected an error")
+	}
+	if _, err := os.Stat(argsFile); err == nil {
+		t.Error("qstat was called")
+	}
+}
+
+func TestGetJobStatusByIDUnknownJob(t *testing.T) {
+	fixture, err := filepath.Abs(filepath.Join("testdata", "9.1.8", "unknown.xml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeQstat(t, "cat "+fixture)
+	_, err = GetJobStatusByID("99999")
+	var drmaaErr *drmaa.Error
+	if !errors.As(err, &drmaaErr) || drmaaErr.ID != drmaa.InvalidJob {
+		t.Errorf("got %v, want an InvalidJob error", err)
+	}
+}
+
+func TestQstatTimeout(t *testing.T) {
+	fakeQstat(t, "exec sleep 30")
+	saved := qstatTimeout
+	qstatTimeout = 200 * time.Millisecond
+	defer func() { qstatTimeout = saved }()
+
+	started := time.Now()
+	_, err := GetClusterJobsStatus()
+	if err == nil || !strings.Contains(err.Error(), "did not finish") {
+		t.Errorf("got %v, want a timeout error", err)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Errorf("returned after %v", elapsed)
 	}
 }
