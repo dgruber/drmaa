@@ -170,7 +170,10 @@ func TestLiveCluster(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Exit()
+	// a cleanup and not a defer: cleanups run after the test function
+	// returned, in reverse order, so the jobs are deleted before the
+	// session ends
+	t.Cleanup(func() { s.Exit() })
 
 	single := runJob(t, &s, "-l h_rt=600 -M a@x.org,b@y.org", "600")[0]
 	array := runJob(t, &s, "-t 1-2", "600")
