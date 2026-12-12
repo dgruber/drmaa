@@ -28,6 +28,8 @@
 package drmaa
 
 import (
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -468,5 +470,213 @@ func TestMakeUsageMap(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// expectErrorID fails the test if err is not a drmaa error with the given ID
+// and a message.
+func expectErrorID(t *testing.T, what string, err error, id ErrorID) {
+	t.Helper()
+	var drmaaErr *Error
+	if !errors.As(err, &drmaaErr) || drmaaErr.ID != id || drmaaErr.Message == "" {
+		t.Errorf("%s: got %#v, want an error with ID %d and a message", what, err, id)
+	}
+}
+
+// newTestTemplate returns an allocated job template running /bin/sleep 600
+// which is deleted when the test ends.
+func newTestTemplate(t *testing.T, s *Session) *JobTemplate {
+	t.Helper()
+	jt, err := s.AllocateJobTemplate()
+	if err != nil {
+		t.Fatalf("Error during AllocateJobTemplate(): %s", err)
+	}
+	t.Cleanup(func() { s.DeleteJobTemplate(&jt) })
+	jt.SetRemoteCommand("/bin/sleep")
+	jt.SetArg("600")
+	jt.SetOutputPath(":/dev/null")
+	jt.SetJoinFiles(true)
+	return &jt
+}
+
+// TestSetStartTimeIsAcceptedBySubmission checks that the start time is
+// written in the DRMAA date format. Seconds since Epoch were accepted by
+// SetStartTime() but made every submission with the template fail.
+func TestSetStartTimeIsAcceptedBySubmission(t *testing.T) {
+	s, err := MakeSession()
+	if err != nil {
+		t.Fatalf("Error during MakeSession(): %s", err)
+	}
+	defer s.Exit()
+	jt := newTestTemplate(t, &s)
+
+	start := time.Now().Add(2 * time.Hour).Truncate(time.Second)
+	if err := jt.SetStartTime(start); err != nil {
+		t.Fatalf("Error during SetStartTime(): %s", err)
+	}
+	if got, err := jt.StartTime(); err != nil || !got.Equal(start) {
+		t.Errorf("StartTime() = %v, %v; want %v", got, err, start)
+	}
+
+	jobID, err := s.RunJob(jt)
+	if err != nil {
+		t.Fatalf("A job with a start time was not accepted: %s", err)
+	}
+	defer s.TerminateJob(jobID)
+	if ps, err := s.JobPs(jobID); err != nil || ps == PsRunning || ps == PsDone || ps == PsFailed {
+		t.Errorf("Job with a start time in two hours is in state %s (%v)", ps, err)
+	}
+}
+
+// TestSetNativeSpecificationRejectsLineBreaks checks that line breaks do not
+// reach libdrmaa, which counts the options split at blanks and tabs but
+// splits at all white space when it fills the array.
+func TestSetNativeSpecificationRejectsLineBreaks(t *testing.T) {
+	s, err := MakeSession()
+	if err != nil {
+		t.Fatalf("Error during MakeSession(): %s", err)
+	}
+	defer s.Exit()
+	jt := newTestTemplate(t, &s)
+
+	for _, native := range []string{"-N\nx", "-N x\r", "-N\vx", "-N\fx"} {
+		expectErrorID(t, "SetNativeSpecification("+strings.TrimSpace(native)+")",
+			jt.SetNativeSpecification(native), InvalidArgument)
+	}
+	if err := jt.SetNativeSpecification("-N x\t-p -1"); err != nil {
+		t.Errorf("Native specification with a tab was rejected: %s", err)
+	}
+}
+
+// TestLongAttributeValuesAreReadCompletely checks values which do not fit
+// into the default buffers of 1024 bytes. They used to be cut on reading.
+func TestLongAttributeValuesAreReadCompletely(t *testing.T) {
+	s, err := MakeSession()
+	if err != nil {
+		t.Fatalf("Error during MakeSession(): %s", err)
+	}
+	defer s.Exit()
+	jt := newTestTemplate(t, &s)
+
+	long := strings.Repeat("x", 5000)
+	testStringSetter(t, jt.SetJobName, long, jt.JobName)
+	testStringSetter(t, jt.SetJobName, long[:1024], jt.JobName)
+	testVectorSetter(t, jt.SetArgs, []string{"a", long, long[:1023], long[:1024]}, jt.Args)
+}
+
+// TestVectorAttributesCanBeCleared checks that an empty slice removes the
+// values set before. It used to keep them, so a reused template submitted
+// the old arguments.
+func TestVectorAttributesCanBeCleared(t *testing.T) {
+	s, err := MakeSession()
+	if err != nil {
+		t.Fatalf("Error during MakeSession(): %s", err)
+	}
+	defer s.Exit()
+	jt := newTestTemplate(t, &s)
+
+	testVectorSetter(t, jt.SetArgs, nil, jt.Args)
+	testVectorSetter(t, jt.SetEnv, []string{"A=1"}, jt.Env)
+	testVectorSetter(t, jt.SetEnv, []string{}, jt.Env)
+	testVectorSetter(t, jt.SetEmail, []string{"a@b.c"}, jt.Email)
+	testVectorSetter(t, jt.SetEmail, nil, jt.Email)
+}
+
+// TestInvalidInputIsRejected checks job IDs which libdrmaa reads as
+// another job than the cluster commands do, unknown control actions and
+// NUL bytes, which would cut a string handed to C.
+func TestInvalidInputIsRejected(t *testing.T) {
+	s, err := MakeSession()
+	if err != nil {
+		t.Fatalf("Error during MakeSession(): %s", err)
+	}
+	defer s.Exit()
+	jt := newTestTemplate(t, &s)
+
+	for _, id := range []string{"", "12,13", "12*", "12 13", " 12", "12\n", "12\x00"} {
+		_, errPs := s.JobPs(id)
+		expectErrorID(t, "JobPs", errPs, InvalidArgument)
+		expectErrorID(t, "TerminateJob", s.TerminateJob(id), InvalidArgument)
+		_, errWait := s.Wait(id, TimeoutNoWait)
+		expectErrorID(t, "Wait", errWait, InvalidArgument)
+		expectErrorID(t, "Synchronize", s.Synchronize([]string{id}, TimeoutNoWait, false), InvalidArgument)
+	}
+	expectErrorID(t, "Control with unknown action", s.Control("1", controlType(99)), InvalidArgument)
+	expectErrorID(t, "SetJobName with NUL", jt.SetJobName("a\x00b"), InvalidArgument)
+	expectErrorID(t, "SetArgs with NUL", jt.SetArgs([]string{"a\x00b"}), InvalidArgument)
+
+	// the session constants are no job IDs but must still be accepted
+	if err := s.Synchronize([]string{"DRMAA_JOB_IDS_SESSION_ALL"}, TimeoutNoWait, false); err != nil {
+		t.Errorf("Synchronize(DRMAA_JOB_IDS_SESSION_ALL) without jobs: %s", err)
+	}
+}
+
+// TestErrorsHaveMessageAndID checks errors for which libdrmaa writes no
+// diagnosis text and IDs which are not in the DRMAA standard.
+func TestErrorsHaveMessageAndID(t *testing.T) {
+	s, err := MakeSession()
+	if err != nil {
+		t.Fatalf("Error during MakeSession(): %s", err)
+	}
+	if err := s.Exit(); err != nil {
+		t.Fatalf("Error during Exit(): %s", err)
+	}
+	expectErrorID(t, "second Exit()", s.Exit(), NoActiveSession)
+
+	if got := StrError(ErrorID(1000)); got == StrError(Success) || got == "" {
+		t.Errorf("StrError() of an unknown ID is %q", got)
+	}
+	if got := StrError(InvalidJob); got == "" || got == StrError(Success) {
+		t.Errorf("StrError(InvalidJob) is %q", got)
+	}
+}
+
+// TestNilJobTemplateDoesNotPanic checks that all methods of a nil job
+// template pointer report an error. Some of them dereferenced it.
+func TestNilJobTemplateDoesNotPanic(t *testing.T) {
+	var jt *JobTemplate
+	setters := map[string]error{
+		"SetRemoteCommand":      jt.SetRemoteCommand("x"),
+		"SetInputPath":          jt.SetInputPath("x"),
+		"SetOutputPath":         jt.SetOutputPath("x"),
+		"SetErrorPath":          jt.SetErrorPath("x"),
+		"SetEnv":                jt.SetEnv([]string{"x"}),
+		"SetEmail":              jt.SetEmail([]string{"x"}),
+		"SetJobSubmissionState": jt.SetJobSubmissionState(HoldState),
+		"SetTransferFiles":      jt.SetTransferFiles(FileTransferMode{}),
+	}
+	for name, err := range setters {
+		if err == nil {
+			t.Errorf("%s() on a nil job template reported success", name)
+		}
+	}
+	if _, err := jt.RemoteCommand(); err == nil {
+		t.Error("RemoteCommand() on a nil job template reported success")
+	}
+	if _, err := jt.JobSubmissionState(); err == nil {
+		t.Error("JobSubmissionState() on a nil job template reported success")
+	}
+	_ = jt.String()
+}
+
+// TestRunBulkJobsReturnsAllJobIDs checks the job IDs of an array job.
+func TestRunBulkJobsReturnsAllJobIDs(t *testing.T) {
+	s, err := MakeSession()
+	if err != nil {
+		t.Fatalf("Error during MakeSession(): %s", err)
+	}
+	defer s.Exit()
+	jt := newTestTemplate(t, &s)
+	jt.SetJobSubmissionState(HoldState)
+
+	ids, err := s.RunBulkJobs(jt, 1, 5, 2)
+	for _, id := range ids {
+		defer s.TerminateJob(id)
+	}
+	if err != nil {
+		t.Fatalf("Error during RunBulkJobs(): %s", err)
+	}
+	if len(ids) != 3 || !strings.HasSuffix(ids[0], ".1") || !strings.HasSuffix(ids[2], ".5") {
+		t.Errorf("RunBulkJobs(1, 5, 2) returned %q", ids)
 	}
 }

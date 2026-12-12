@@ -56,6 +56,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unsafe"
 )
 
@@ -75,8 +76,11 @@ import (
 #endif
  #include "drmaa.h"
 
+// Allocates a buffer for size characters plus the terminating NUL byte.
+// The DRMAA library treats the length argument of output buffers as the
+// number of characters and writes the terminator behind them.
 static char* makeString(size_t size) {
-   return calloc(sizeof(char), size);
+   return calloc(sizeof(char), size + 1);
 }
 
 static char** makeStringArray(const int size) {
@@ -99,9 +103,14 @@ static void freeStringArray(char **a, const int size) {
    free(a);
 }
 
+// pbs-drmaa and slurm-drmaa write a size_t, Grid Engine an int. A size_t
+// written through the int pointer would overwrite memory behind it.
 static int _drmaa_get_num_attr_values(drmaa_attr_values_t* values, int *size) {
 #if defined(TORQUE) || defined(SLURM)
-    return drmaa_get_num_attr_values(values, (size_t *) size);
+    size_t num = 0;
+    int ret = drmaa_get_num_attr_values(values, &num);
+    *size = (int) num;
+    return ret;
 #else
     return drmaa_get_num_attr_values(values, size);
 #endif
@@ -109,7 +118,10 @@ static int _drmaa_get_num_attr_values(drmaa_attr_values_t* values, int *size) {
 
 static int _drmaa_get_num_attr_names(drmaa_attr_names_t* names, int *size) {
 #if defined(TORQUE) || defined(SLURM)
-    return drmaa_get_num_attr_names(names, (size_t *) size);
+    size_t num = 0;
+    int ret = drmaa_get_num_attr_names(names, &num);
+    *size = (int) num;
+    return ret;
 #else
     return drmaa_get_num_attr_names(names, size);
 #endif
@@ -130,6 +142,15 @@ const version string = "0.9"
 
 // default string size
 const stringSize C.size_t = C.DRMAA_ERROR_STRING_BUFFER
+
+// maxValueSize limits the buffer size used for reading job template
+// attributes. Longer values are returned cut to this size.
+const maxValueSize C.size_t = 1 << 20
+
+// startTimeLayout is the DRMAA date format ([[[[CC]YY/]MM/]DD] hh:mm[:ss])
+// used for the start time. Without a time zone the DRM takes it as local
+// time of the submitting host.
+const startTimeLayout = "2006/01/02 15:04:05"
 const jobnameSize C.size_t = C.DRMAA_JOBNAME_BUFFER
 const attrnameSize C.size_t = C.DRMAA_ATTR_BUFFER
 
@@ -395,7 +416,7 @@ func (ji *JobInfo) ExitStatus() int64 {
 	return ji.exitStatus
 }
 
-// HasSignaled returns if the job has been signaled.
+// HasSignaled returns if the job has been signaled (drmaa_wifsignaled).
 func (ji *JobInfo) HasSignaled() bool {
 	return ji.hasSignaled
 }
@@ -405,7 +426,9 @@ func (ji *JobInfo) TerminationSignal() string {
 	return ji.terminationSignal
 }
 
-// HasAborted returns if the job was aborted.
+// HasAborted returns if the job ended before it ran (drmaa_wifaborted),
+// for example because it was deleted while pending. Earlier versions of
+// this package returned the same value as HasSignaled().
 func (ji *JobInfo) HasAborted() bool {
 	return ji.hasAborted
 }
@@ -433,6 +456,62 @@ func makeError(msg string, id ErrorID) Error {
 	return ce
 }
 
+// lookupErrorID maps a C DRMAA error code to its ErrorID. Codes which are
+// not part of the DRMAA standard are reported as InternalError.
+func lookupErrorID(errNumber C.int) ErrorID {
+	if id, found := errorID[errNumber]; found {
+		return id
+	}
+	return InternalError
+}
+
+// newError creates the error of a failed DRMAA call. Some calls fail
+// without writing a diagnosis text, the standard text of the error code
+// is used then.
+func newError(errNumber C.int, diag *C.char) *Error {
+	var msg string
+	if diag != nil {
+		msg = C.GoString(diag)
+	}
+	if msg == "" {
+		msg = C.GoString(C.drmaa_strerror(errNumber))
+	}
+	if msg == "" {
+		msg = fmt.Sprintf("DRMAA error %d", int(errNumber))
+	}
+	ce := makeError(msg, lookupErrorID(errNumber))
+	return &ce
+}
+
+// invalidArgument creates an InvalidArgument error.
+func invalidArgument(msg string) *Error {
+	ce := makeError(msg, InvalidArgument)
+	return &ce
+}
+
+// checkJobID rejects job IDs which libdrmaa and the cluster would read
+// as different jobs. Open Cluster Scheduler takes only the leading number
+// of a job ID, so "12,13" or "12*" address job 12 while qstat reads them
+// as other jobs. Control characters (including NUL, which would cut the
+// string), blanks, "," and "*" are not part of the job IDs of any
+// supported DRM.
+func checkJobID(jobID string) error {
+	if jobID == "" || strings.ContainsAny(jobID, " ,*") ||
+		strings.IndexFunc(jobID, unicode.IsControl) >= 0 {
+		return invalidArgument(fmt.Sprintf("Invalid job ID %q", jobID))
+	}
+	return nil
+}
+
+// checkValue rejects strings with a NUL byte, which would silently cut
+// them when they are handed to the C library.
+func checkValue(value string) error {
+	if strings.ContainsRune(value, 0) {
+		return invalidArgument("Value contains a NUL byte")
+	}
+	return nil
+}
+
 // Error implements the Go error interface for the drmaa.Error type.
 func (ce Error) Error() string {
 	return ce.Message
@@ -442,10 +521,10 @@ func (ce Error) Error() string {
 
 // StrError maps an ErrorId to an error string.
 func StrError(id ErrorID) string {
-	// check if not found
-	var ie C.int
-	ie = internalError[id]
-
+	ie, found := internalError[id]
+	if !found {
+		return fmt.Sprintf("unknown DRMAA error ID %d", int(id))
+	}
 	errStr := C.drmaa_strerror(ie)
 	return C.GoString(errStr)
 }
@@ -460,9 +539,8 @@ func GetContact() (string, error) {
 
 	errNumber := C.drmaa_get_contact(contact, stringSize, diag, stringSize)
 
-	if errNumber != C.DRMAA_ERRNO_SUCCESS && diag != nil {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return "", &ce
+	if errNumber != C.DRMAA_ERRNO_SUCCESS {
+		return "", newError(errNumber, diag)
 	}
 	return C.GoString(contact), nil
 }
@@ -483,9 +561,8 @@ func (s *Session) GetDrmSystem() (string, error) {
 	errNumber := C.drmaa_get_DRM_system(drm, stringSize,
 		diag, stringSize)
 
-	if errNumber != C.DRMAA_ERRNO_SUCCESS && diag != nil {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return "", &ce
+	if errNumber != C.DRMAA_ERRNO_SUCCESS {
+		return "", newError(errNumber, diag)
 	}
 
 	return C.GoString(drm), nil
@@ -527,11 +604,10 @@ func (s *Session) Init(contactString string) error {
 		errNumber = C.drmaa_init(csp, diag, stringSize)
 	}
 
-	if errNumber != C.DRMAA_ERRNO_SUCCESS && diag != nil {
+	if errNumber != C.DRMAA_ERRNO_SUCCESS {
 		// convert ERROR string back
 		s.initialized = false
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return &ce
+		return newError(errNumber, diag)
 	}
 	s.initialized = true
 	return nil
@@ -543,9 +619,8 @@ func (s *Session) Exit() error {
 	defer C.free(unsafe.Pointer(diag))
 
 	errNumber := C.drmaa_exit(diag, stringSize)
-	if errNumber != C.DRMAA_ERRNO_SUCCESS && diag != nil {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return &ce
+	if errNumber != C.DRMAA_ERRNO_SUCCESS {
+		return newError(errNumber, diag)
 	}
 	return nil
 }
@@ -581,8 +656,7 @@ func (s *Session) getAttributeNames(vectorAttributes bool) ([]string, error) {
 	}
 
 	if errNumber != C.DRMAA_ERRNO_SUCCESS {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return nil, &ce
+		return nil, newError(errNumber, diag)
 	}
 	// released on every path, also when reading the attributes below fails
 	defer C.drmaa_release_attr_names(vector)
@@ -592,8 +666,7 @@ func (s *Session) getAttributeNames(vectorAttributes bool) ([]string, error) {
 	var size C.int
 	errNumber = C._drmaa_get_num_attr_names(vector, &size)
 	if errNumber != C.DRMAA_ERRNO_SUCCESS {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return nil, &ce
+		return nil, newError(errNumber, diag)
 	}
 
 	attributes := make([]string, 0, int(size))
@@ -625,9 +698,8 @@ func (s *Session) AllocateJobTemplate() (jt JobTemplate, err error) {
 
 	//var jtp *C.drmaa_job_template_t
 	errNumber := C.drmaa_allocate_job_template(&jt.jt, diag, stringSize)
-	if errNumber != C.DRMAA_ERRNO_SUCCESS && diag != nil {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return jt, &ce
+	if errNumber != C.DRMAA_ERRNO_SUCCESS {
+		return jt, newError(errNumber, diag)
 	}
 	return jt, nil
 }
@@ -650,9 +722,8 @@ func (s *Session) DeleteJobTemplate(jt *JobTemplate) error {
 
 	// de-allocate job template in memory
 	errNumber := C.drmaa_delete_job_template(jt.jt, diag, stringSize)
-	if errNumber != C.DRMAA_ERRNO_SUCCESS && diag != nil {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return &ce
+	if errNumber != C.DRMAA_ERRNO_SUCCESS {
+		return newError(errNumber, diag)
 	}
 	// the C job template is freed, forget the pointer so that it can not be
 	// freed or dereferenced a second time
@@ -675,9 +746,8 @@ func (s *Session) RunJob(jt *JobTemplate) (string, error) {
 
 	errNumber := C.drmaa_run_job(jobID, jobnameSize, jt.jt, diag, stringSize)
 
-	if errNumber != C.DRMAA_ERRNO_SUCCESS && diag != nil {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return "", &ce
+	if errNumber != C.DRMAA_ERRNO_SUCCESS {
+		return "", newError(errNumber, diag)
 	}
 	return C.GoString(jobID), nil
 }
@@ -699,17 +769,25 @@ func (s *Session) RunBulkJobs(jt *JobTemplate, start, end, incr int) ([]string, 
 	errNumber := C._drmaa_run_bulk_jobs(&ids, jt.jt, C.int(start), C.int(end), C.int(incr),
 		diag, stringSize)
 
-	if errNumber != C.DRMAA_ERRNO_SUCCESS && diag != nil {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return nil, &ce
+	if errNumber != C.DRMAA_ERRNO_SUCCESS {
+		return nil, newError(errNumber, diag)
 	}
 	// the job id vector is allocated by the DRMAA library and does not
 	// leave this function, hence it must be released here
 	defer C.drmaa_release_job_ids(ids)
 
-	// collect job ids
+	// collect job ids; any other end than NoMoreElements is an error, the
+	// job IDs read so far are returned with it, so that the caller can
+	// handle the jobs which were submitted
 	var jobIds []string
-	for C.drmaa_get_next_job_id(ids, jobID, C.DRMAA_JOBNAME_BUFFER) == C.DRMAA_ERRNO_SUCCESS {
+	for {
+		errNumber = C.drmaa_get_next_job_id(ids, jobID, jobnameSize)
+		if errNumber == C.DRMAA_ERRNO_NO_MORE_ELEMENTS {
+			break
+		}
+		if errNumber != C.DRMAA_ERRNO_SUCCESS {
+			return jobIds, newError(errNumber, nil)
+		}
 		jobIds = append(jobIds, C.GoString(jobID))
 	}
 
@@ -719,7 +797,14 @@ func (s *Session) RunBulkJobs(jt *JobTemplate, start, end, incr int) ([]string, 
 // Control sends a job modification request, i.e. terminates, suspends,
 // resumes a job or sets it in a the hold state or release it from the
 // job hold state.
+//
+// The job ID must not contain blanks, ",", "*" or control characters,
+// see checkJobID. The DRMAA constants DRMAA_JOB_IDS_SESSION_ALL and
+// DRMAA_JOB_IDS_SESSION_ANY are accepted and act on all jobs of the session.
 func (s *Session) Control(jobID string, action controlType) error {
+	if err := checkJobID(jobID); err != nil {
+		return err
+	}
 	diag := C.makeString(stringSize)
 	defer C.free(unsafe.Pointer(diag))
 	var ca C.int
@@ -735,13 +820,14 @@ func (s *Session) Control(jobID string, action controlType) error {
 		ca = C.DRMAA_CONTROL_HOLD
 	case Release:
 		ca = C.DRMAA_CONTROL_RELEASE
+	default:
+		return invalidArgument(fmt.Sprintf("Unknown control action %d", int(action)))
 	}
 
 	jobid := C.CString(jobID)
 	defer C.free(unsafe.Pointer(jobid))
 	if errNumber := C.drmaa_control(jobid, ca, diag, stringSize); errNumber != C.DRMAA_ERRNO_SUCCESS {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return &ce
+		return newError(errNumber, diag)
 	}
 	return nil
 }
@@ -776,7 +862,12 @@ func (s *Session) ReleaseJob(jobID string) error {
 // Synchronize blocks the programm until the given jobs finshed or
 // a specific timeout is reached.
 func (s *Session) Synchronize(jobIds []string, timeout int64, dispose bool) error {
-	// TODO handle special string: DRMAA_ID_SESSION_ALL
+	// DRMAA_JOB_IDS_SESSION_ALL is passed through like a job ID
+	for _, jobID := range jobIds {
+		if err := checkJobID(jobID); err != nil {
+			return err
+		}
+	}
 	diag := C.makeString(stringSize)
 	defer C.free(unsafe.Pointer(diag))
 
@@ -800,8 +891,7 @@ func (s *Session) Synchronize(jobIds []string, timeout int64, dispose bool) erro
 
 	if errNumber := C.drmaa_synchronize(jobids, C.long(timeout), disp,
 		diag, stringSize); errNumber != C.DRMAA_ERRNO_SUCCESS {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return &ce
+		return newError(errNumber, diag)
 	}
 
 	return nil
@@ -809,7 +899,15 @@ func (s *Session) Synchronize(jobIds []string, timeout int64, dispose bool) erro
 
 // Wait blocks until the job left the DRM system or a timeout is reached and
 // returns a JobInfo structure.
+//
+// For a job which finished without resource usage data, typically a job
+// deleted before it ran, the DRM reports NoRusage. The job is gone from
+// the session then, so Wait returns the JobInfo (without resource usage)
+// together with the NoRusage error.
 func (s *Session) Wait(jobID string, timeout int64) (jobinfo JobInfo, err error) {
+	if err := checkJobID(jobID); err != nil {
+		return jobinfo, err
+	}
 	diag := C.makeString(stringSize)
 	defer C.free(unsafe.Pointer(diag))
 
@@ -823,20 +921,27 @@ func (s *Session) Wait(jobID string, timeout int64) (jobinfo JobInfo, err error)
 	jobid := C.CString(jobID)
 	defer C.free(unsafe.Pointer(jobid))
 
-	if errNumber := C.drmaa_wait(jobid, jobIDOut, jobnameSize, &cstat,
-		C.long(timeout), &crusage, diag, stringSize); errNumber != C.DRMAA_ERRNO_SUCCESS {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return jobinfo, &ce
+	var waitErr error
+	errNumber := C.drmaa_wait(jobid, jobIDOut, jobnameSize, &cstat,
+		C.long(timeout), &crusage, diag, stringSize)
+	switch errNumber {
+	case C.DRMAA_ERRNO_SUCCESS:
+	case C.DRMAA_ERRNO_NO_RUSAGE:
+		// status and job ID are set, only the usage is missing
+		waitErr = newError(errNumber, diag)
+	default:
+		return jobinfo, newError(errNumber, diag)
 	}
 	// the resource usage vector is allocated by the DRMAA library, releasing
 	// it here covers all error paths below as well
-	defer C.drmaa_release_attr_values(crusage)
+	if crusage != nil {
+		defer C.drmaa_release_attr_values(crusage)
+	}
 
 	// fill JobInfo struct
 	exited := C.int(0)
 	if errNumber := C.drmaa_wifexited(&exited, cstat, diag, stringSize); errNumber != C.DRMAA_ERRNO_SUCCESS {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return jobinfo, &ce
+		return jobinfo, newError(errNumber, diag)
 	}
 	if exited == 0 {
 		jobinfo.hasExited = false
@@ -845,16 +950,14 @@ func (s *Session) Wait(jobID string, timeout int64) (jobinfo JobInfo, err error)
 		// set exit status
 		exitstatus := C.int(0)
 		if errNumber := C.drmaa_wexitstatus(&exitstatus, cstat, diag, stringSize); errNumber != C.DRMAA_ERRNO_SUCCESS {
-			ce := makeError(C.GoString(diag), errorID[errNumber])
-			return jobinfo, &ce
+			return jobinfo, newError(errNumber, diag)
 		}
 		jobinfo.exitStatus = int64(exitstatus)
 	}
 
 	signaled := C.int(0)
 	if errNumber := C.drmaa_wifsignaled(&signaled, cstat, diag, stringSize); errNumber != C.DRMAA_ERRNO_SUCCESS {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return jobinfo, &ce
+		return jobinfo, newError(errNumber, diag)
 	}
 	if signaled == 0 {
 		jobinfo.hasSignaled = false
@@ -863,16 +966,14 @@ func (s *Session) Wait(jobID string, timeout int64) (jobinfo JobInfo, err error)
 		termsig := C.makeString(stringSize)
 		defer C.free(unsafe.Pointer(termsig))
 		if errNumber := C.drmaa_wtermsig(termsig, stringSize, cstat, diag, stringSize); errNumber != C.DRMAA_ERRNO_SUCCESS {
-			ce := makeError(C.GoString(diag), errorID[errNumber])
-			return jobinfo, &ce
+			return jobinfo, newError(errNumber, diag)
 		}
 		jobinfo.terminationSignal = C.GoString(termsig)
 	}
 
 	aborted := C.int(0)
-	if errNumber := C.drmaa_wifsignaled(&aborted, cstat, diag, stringSize); errNumber != C.DRMAA_ERRNO_SUCCESS {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return jobinfo, &ce
+	if errNumber := C.drmaa_wifaborted(&aborted, cstat, diag, stringSize); errNumber != C.DRMAA_ERRNO_SUCCESS {
+		return jobinfo, newError(errNumber, diag)
 	}
 	if aborted == 0 {
 		jobinfo.hasAborted = false
@@ -882,8 +983,7 @@ func (s *Session) Wait(jobID string, timeout int64) (jobinfo JobInfo, err error)
 
 	coreDumped := C.int(0)
 	if errNumber := C.drmaa_wcoredump(&coreDumped, cstat, diag, stringSize); errNumber != C.DRMAA_ERRNO_SUCCESS {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return jobinfo, &ce
+		return jobinfo, newError(errNumber, diag)
 	}
 	if coreDumped == 0 {
 		jobinfo.hasCoreDump = false
@@ -893,11 +993,15 @@ func (s *Session) Wait(jobID string, timeout int64) (jobinfo JobInfo, err error)
 
 	jobinfo.jobID = C.GoString(jobIDOut)
 
+	if crusage == nil {
+		jobinfo.resourceUsage = map[string]string{}
+		return jobinfo, waitErr
+	}
+
 	// rusage
 	usageLength := C.int(0)
 	if errNumber := C._drmaa_get_num_attr_values(crusage, &usageLength); errNumber != C.DRMAA_ERRNO_SUCCESS {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return jobinfo, &ce
+		return jobinfo, newError(errNumber, diag)
 	}
 
 	usageArray := make([]string, 0, int(usageLength))
@@ -911,7 +1015,7 @@ func (s *Session) Wait(jobID string, timeout int64) (jobinfo JobInfo, err error)
 	// make a map out of the array
 	jobinfo.resourceUsage = makeUsageMap(usageArray)
 
-	return jobinfo, nil
+	return jobinfo, waitErr
 }
 
 // makeUsageMap creates out of an array of job usage
@@ -937,6 +1041,9 @@ func makeUsageMap(usageArray []string) map[string]string {
 
 // JobPs returns the current state of a job.
 func (s *Session) JobPs(jobID string) (PsType, error) {
+	if err := checkJobID(jobID); err != nil {
+		return 0, err
+	}
 	outPs := C.int(0)
 	diag := C.makeString(stringSize)
 	defer C.free(unsafe.Pointer(diag))
@@ -944,9 +1051,8 @@ func (s *Session) JobPs(jobID string) (PsType, error) {
 	id := C.CString(jobID)
 	defer C.free(unsafe.Pointer(id))
 
-	if errNumber := C.drmaa_job_ps(id, &outPs, diag, stringSize); errNumber != C.DRMAA_ERRNO_SUCCESS && diag != nil {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return 0, &ce
+	if errNumber := C.drmaa_job_ps(id, &outPs, diag, stringSize); errNumber != C.DRMAA_ERRNO_SUCCESS {
+		return 0, newError(errNumber, diag)
 	}
 
 	var psType PsType
@@ -1019,6 +1125,9 @@ func (jt *JobTemplate) String() string {
 // setNameValue sets a name, value attribute pair into a job template. The name
 // is usually a constant defined by the DRMAA header file (spec).
 func setNameValue(jt *C.drmaa_job_template_t, name string, value string) error {
+	if err := checkValue(value); err != nil {
+		return err
+	}
 	diag := C.makeString(stringSize)
 	defer C.free(unsafe.Pointer(diag))
 
@@ -1030,33 +1139,44 @@ func setNameValue(jt *C.drmaa_job_template_t, name string, value string) error {
 
 	errNumber := C.drmaa_set_attribute(jt, n, v, diag, stringSize)
 	if errNumber != C.DRMAA_ERRNO_SUCCESS {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return &ce
+		return newError(errNumber, diag)
 	}
 	return nil
 }
 
-func getStringValue(jt *C.drmaa_job_template_t, name string) (string, error) {
-	if jt == nil {
+// getStringValue returns the value of a job template attribute. The DRMAA
+// library cuts values to the buffer size without an error, so a value
+// which fills the buffer is read again with a larger one.
+func getStringValue(jt *JobTemplate, name string) (string, error) {
+	if jt == nil || jt.jt == nil {
 		ce := makeError("No job template", errorID[C.DRMAA_ERRNO_INVALID_JOB])
 		return "", &ce
 	}
 
-	diag := C.makeString(stringSize)
-	defer C.free(unsafe.Pointer(diag))
-
-	v := C.makeString(stringSize)
-	defer C.free(unsafe.Pointer(v))
-
 	n := C.CString(name)
 	defer C.free(unsafe.Pointer(n))
 
-	errNumber := C.drmaa_get_attribute(jt, n, v, stringSize, diag, stringSize)
-	if errNumber != C.DRMAA_ERRNO_SUCCESS {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return "", &ce
+	for size := stringSize; ; size *= 2 {
+		value, err := getAttribute(jt.jt, n, size)
+		if err != nil || C.size_t(len(value)) < size || size >= maxValueSize {
+			return value, err
+		}
 	}
+}
 
+// getAttribute reads a job template attribute into a buffer of size
+// characters.
+func getAttribute(jt *C.drmaa_job_template_t, name *C.char, size C.size_t) (string, error) {
+	diag := C.makeString(stringSize)
+	defer C.free(unsafe.Pointer(diag))
+
+	v := C.makeString(size)
+	defer C.free(unsafe.Pointer(v))
+
+	errNumber := C.drmaa_get_attribute(jt, name, v, size, diag, stringSize)
+	if errNumber != C.DRMAA_ERRNO_SUCCESS {
+		return "", newError(errNumber, diag)
+	}
 	return C.GoString(v), nil
 }
 
@@ -1065,7 +1185,7 @@ func getStringValue(jt *C.drmaa_job_template_t, name string) (string, error) {
 // SetRemoteCommand sets the path or the name of the binary to be started
 // as a job in the job template.
 func (jt *JobTemplate) SetRemoteCommand(cmd string) error {
-	if jt.jt != nil {
+	if jt != nil && jt.jt != nil {
 		return setNameValue(jt.jt, C.DRMAA_REMOTE_COMMAND, cmd)
 	}
 	ce := makeError("No job template", errorID[C.DRMAA_ERRNO_INVALID_JOB])
@@ -1075,14 +1195,14 @@ func (jt *JobTemplate) SetRemoteCommand(cmd string) error {
 // RemoteCommand returns the currently set binary which is going to be
 // executed from the job template.
 func (jt *JobTemplate) RemoteCommand() (string, error) {
-	return getStringValue(jt.jt, C.DRMAA_REMOTE_COMMAND)
+	return getStringValue(jt, C.DRMAA_REMOTE_COMMAND)
 }
 
 // SetInputPath sets the input file which the job gets
 // set when it is executed. The content of the file is
 // forwarded as STDIN to the job.
 func (jt *JobTemplate) SetInputPath(path string) error {
-	if jt.jt != nil {
+	if jt != nil && jt.jt != nil {
 		return setNameValue(jt.jt, C.DRMAA_INPUT_PATH, path)
 	}
 	ce := makeError("No job template", errorID[C.DRMAA_ERRNO_INVALID_JOB])
@@ -1092,14 +1212,14 @@ func (jt *JobTemplate) SetInputPath(path string) error {
 // InputPath returns the input file of the remote command set
 // in the job template.
 func (jt *JobTemplate) InputPath() (string, error) {
-	return getStringValue(jt.jt, C.DRMAA_INPUT_PATH)
+	return getStringValue(jt, C.DRMAA_INPUT_PATH)
 }
 
 // SetOutputPath sets the path to a directory or a file which is
 // used as output file or directory. Everything the job writes
 // to standard output (stdout) is written in that file.
 func (jt *JobTemplate) SetOutputPath(path string) error {
-	if jt.jt != nil {
+	if jt != nil && jt.jt != nil {
 		return setNameValue(jt.jt, C.DRMAA_OUTPUT_PATH, path)
 	}
 	ce := makeError("No job template", errorID[C.DRMAA_ERRNO_INVALID_JOB])
@@ -1108,14 +1228,14 @@ func (jt *JobTemplate) SetOutputPath(path string) error {
 
 // OutputPath returns the output path set in the job template.
 func (jt *JobTemplate) OutputPath() (string, error) {
-	return getStringValue(jt.jt, C.DRMAA_OUTPUT_PATH)
+	return getStringValue(jt, C.DRMAA_OUTPUT_PATH)
 }
 
 // SetErrorPath sets the path to a directory or a file which is
 // used as error file or directory. Everything the job writes to
 // standard error (stderr) is written in that file.
 func (jt *JobTemplate) SetErrorPath(path string) error {
-	if jt.jt != nil {
+	if jt != nil && jt.jt != nil {
 		return setNameValue(jt.jt, C.DRMAA_ERROR_PATH, path)
 	}
 	ce := makeError("No job template", errorID[C.DRMAA_ERRNO_INVALID_JOB])
@@ -1124,7 +1244,7 @@ func (jt *JobTemplate) SetErrorPath(path string) error {
 
 // ErrorPath returns the error path set in the job template.
 func (jt *JobTemplate) ErrorPath() (string, error) {
-	return getStringValue(jt.jt, C.DRMAA_ERROR_PATH)
+	return getStringValue(jt, C.DRMAA_ERROR_PATH)
 }
 
 // setVectorAttributes sets a Go string slice as a char* array in the
@@ -1135,13 +1255,17 @@ func setVectorAttributes(jt *JobTemplate, name *C.char, args []string) error {
 		return &ce
 	}
 
-	if len(args) == 0 {
-		return nil
+	for _, a := range args {
+		if err := checkValue(a); err != nil {
+			return err
+		}
 	}
 
 	diag := C.makeString(stringSize)
 	defer C.free(unsafe.Pointer(diag))
 
+	// an empty slice gives an array with only the terminating NULL, which
+	// clears the attribute
 	values := C.makeStringArray(C.int(len(args) + 1))
 	defer C.freeStringArray(values, C.int(len(args)+1))
 
@@ -1152,9 +1276,8 @@ func setVectorAttributes(jt *JobTemplate, name *C.char, args []string) error {
 	}
 
 	errNumber := C.drmaa_set_vector_attribute(jt.jt, name, values, diag, stringSize)
-	if errNumber != C.DRMAA_ERRNO_SUCCESS && diag != nil {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return &ce
+	if errNumber != C.DRMAA_ERRNO_SUCCESS {
+		return newError(errNumber, diag)
 	}
 	return nil
 }
@@ -1167,32 +1290,43 @@ func getVectorAttribute(jt *JobTemplate, name *C.char) ([]string, error) {
 		return nil, &ce
 	}
 
+	// the DRMAA library cuts values to the buffer size without an error,
+	// so the vector is read again with a larger buffer when a value fills it
+	for size := attrnameSize; ; size *= 2 {
+		attributes, truncated, err := getVectorAttributeValues(jt.jt, name, size)
+		if err != nil || !truncated || size >= maxValueSize {
+			return attributes, err
+		}
+	}
+}
+
+// getVectorAttributeValues reads all values of a vector attribute with a
+// buffer of size characters per value. truncated is true if a value
+// filled the buffer.
+func getVectorAttributeValues(jt *C.drmaa_job_template_t, name *C.char, size C.size_t) (attributes []string, truncated bool, err error) {
 	diag := C.makeString(stringSize)
 	defer C.free(unsafe.Pointer(diag))
 
 	var values *C.drmaa_attr_values_t
 
-	errNumber := C.drmaa_get_vector_attribute(jt.jt, name, &values, diag, stringSize)
-	if errNumber != C.DRMAA_ERRNO_SUCCESS && diag != nil {
-		ce := makeError(C.GoString(diag), errorID[errNumber])
-		return nil, &ce
+	errNumber := C.drmaa_get_vector_attribute(jt, name, &values, diag, stringSize)
+	if errNumber != C.DRMAA_ERRNO_SUCCESS {
+		return nil, false, newError(errNumber, diag)
 	}
+	defer C.drmaa_release_attr_values(values)
 
-	attributes := make([]string, 0, 16)
+	value := C.makeString(size)
+	defer C.free(unsafe.Pointer(value))
 
-	// convert all C attribute names
-	for {
-		attrName := C.makeString(attrnameSize)
-		defer C.free(unsafe.Pointer(attrName))
-		errNumber = C.drmaa_get_next_attr_value(values, attrName, attrnameSize-1)
-		if errNumber != C.DRMAA_ERRNO_SUCCESS {
-			break
+	attributes = make([]string, 0, 16)
+	for C.drmaa_get_next_attr_value(values, value, size) == C.DRMAA_ERRNO_SUCCESS {
+		v := C.GoString(value)
+		if C.size_t(len(v)) >= size {
+			truncated = true
 		}
-		attributes = append(attributes, C.GoString(attrName))
+		attributes = append(attributes, v)
 	}
-	// free the attributes
-	C.drmaa_release_attr_values(values)
-	return attributes, nil
+	return attributes, truncated, nil
 }
 
 // SetArgs sets the arguments for the job executable in the job template.
@@ -1226,7 +1360,7 @@ func (jt *JobTemplate) SetArg(arg string) error {
 // current environment forwarded to the environment of the job
 // when it is executed.
 func (jt *JobTemplate) SetEnv(envs []string) error {
-	if jt.jt != nil {
+	if jt != nil && jt.jt != nil {
 		venv := C.CString(C.DRMAA_V_ENV)
 		defer C.free(unsafe.Pointer(venv))
 		return setVectorAttributes(jt, venv, envs)
@@ -1250,7 +1384,7 @@ func (jt *JobTemplate) Env() ([]string, error) {
 // SetEmail sets the emails addresses in the job template used by the
 // cluster scheduler to send emails to.
 func (jt *JobTemplate) SetEmail(emails []string) error {
-	if jt.jt != nil {
+	if jt != nil && jt.jt != nil {
 		drmaaVEmail := C.CString(C.DRMAA_V_EMAIL)
 		defer C.free(unsafe.Pointer(drmaaVEmail))
 		return setVectorAttributes(jt, drmaaVEmail, emails)
@@ -1274,7 +1408,7 @@ func (jt *JobTemplate) Email() ([]string, error) {
 // SetJobSubmissionState sets the job submission state (like the hold state)
 // in the job template.
 func (jt *JobTemplate) SetJobSubmissionState(state SubmissionState) error {
-	if jt.jt != nil {
+	if jt != nil && jt.jt != nil {
 		if state == HoldState {
 			return setNameValue(jt.jt, C.DRMAA_JS_STATE, "drmaa_hold")
 		} //if (state == ActiveState) {
@@ -1287,7 +1421,7 @@ func (jt *JobTemplate) SetJobSubmissionState(state SubmissionState) error {
 // JobSubmissionState returns the job submission state set in the
 // job template.
 func (jt *JobTemplate) JobSubmissionState() (SubmissionState, error) {
-	value, err := getStringValue(jt.jt, C.DRMAA_JS_STATE)
+	value, err := getStringValue(jt, C.DRMAA_JS_STATE)
 	if err != nil {
 		return ActiveState, err
 	}
@@ -1310,13 +1444,18 @@ func (jt *JobTemplate) SetWD(dir string) error {
 
 // WD returns the working directory set in the job template
 func (jt *JobTemplate) WD() (string, error) {
-	return getStringValue(jt.jt, C.DRMAA_WD)
+	return getStringValue(jt, C.DRMAA_WD)
 }
 
 // SetNativeSpecification sets the native specification (DRM system depended
-// job submission settings) for the job.
+// job submission settings) for the job. Options are separated by blanks or
+// tabs; line breaks, vertical tabs and form feeds are rejected because
+// libdrmaa of Grid Engine overflows a buffer when it splits such a string.
 func (jt *JobTemplate) SetNativeSpecification(native string) error {
 	if jt != nil && jt.jt != nil {
+		if strings.ContainsAny(native, "\n\r\v\f") {
+			return invalidArgument("Native specification must not contain line breaks")
+		}
 		return setNameValue(jt.jt, C.DRMAA_NATIVE_SPECIFICATION, native)
 	}
 	ce := makeError("No job template", errorID[C.DRMAA_ERRNO_INVALID_ARGUMENT])
@@ -1327,13 +1466,14 @@ func (jt *JobTemplate) SetNativeSpecification(native string) error {
 // The native specification string is used for injecting DRM specific job submission
 // requests to the system.
 func (jt *JobTemplate) NativeSpecification() (string, error) {
-	return getStringValue(jt.jt, C.DRMAA_NATIVE_SPECIFICATION)
+	return getStringValue(jt, C.DRMAA_NATIVE_SPECIFICATION)
 }
 
 // SetBlockEmail set the DRMAA_BLOCK_EMAIL in the job template. When this is
 // set it overrides any default behavior of the that might send emails when a job
 // reached a specific state. This is used to prevent emails are going to be
-// send.
+// send. Note that in Grid Engine SetBlockEmail(false) requests a mail at the
+// end of the job.
 func (jt *JobTemplate) SetBlockEmail(blockmail bool) error {
 	if jt != nil && jt.jt != nil {
 		if blockmail {
@@ -1347,7 +1487,7 @@ func (jt *JobTemplate) SetBlockEmail(blockmail bool) error {
 
 // BlockEmail returns true if BLOCK_EMAIL is set in the job template.
 func (jt *JobTemplate) BlockEmail() (bool, error) {
-	value, err := getStringValue(jt.jt, C.DRMAA_BLOCK_EMAIL)
+	value, err := getStringValue(jt, C.DRMAA_BLOCK_EMAIL)
 	if err != nil {
 		return false, err
 	}
@@ -1357,10 +1497,11 @@ func (jt *JobTemplate) BlockEmail() (bool, error) {
 	return false, nil
 }
 
-// SetStartTime sets the earliest job start time for the job.
-func (jt *JobTemplate) SetStartTime(time time.Time) error {
+// SetStartTime sets the earliest job start time for the job. It is stored
+// in the DRMAA date format in local time with a precision of seconds.
+func (jt *JobTemplate) SetStartTime(startTime time.Time) error {
 	if jt != nil && jt.jt != nil {
-		timeString := fmt.Sprintf("%d", time.Unix())
+		timeString := startTime.Local().Format(startTimeLayout)
 		return setNameValue(jt.jt, C.DRMAA_START_TIME, timeString)
 	}
 	ce := makeError("No job template", errorID[C.DRMAA_ERRNO_INVALID_ARGUMENT])
@@ -1369,14 +1510,17 @@ func (jt *JobTemplate) SetStartTime(time time.Time) error {
 
 // StartTime returns the job start time set for the job.
 func (jt *JobTemplate) StartTime() (time.Time, error) {
-	value, err := getStringValue(jt.jt, C.DRMAA_START_TIME)
+	value, err := getStringValue(jt, C.DRMAA_START_TIME)
 	if err != nil {
 		var t time.Time
 		return t, err
 	}
-	sec, errParse := strconv.ParseInt(value, 10, 64)
-	if t := time.Unix(sec, 0); errParse == nil {
+	if t, errParse := time.ParseInLocation(startTimeLayout, value, time.Local); errParse == nil {
 		return t, nil
+	}
+	// seconds since Epoch as written by earlier versions of SetStartTime
+	if sec, errParse := strconv.ParseInt(value, 10, 64); errParse == nil {
+		return time.Unix(sec, 0), nil
 	}
 	ce := makeError("Unknown timestamp", errorID[C.DRMAA_ERRNO_INVALID_ARGUMENT])
 	var t time.Time
@@ -1394,7 +1538,7 @@ func (jt *JobTemplate) SetJobName(jobname string) error {
 
 // JobName returns the name set in the job template.
 func (jt *JobTemplate) JobName() (string, error) {
-	return getStringValue(jt.jt, C.DRMAA_JOB_NAME)
+	return getStringValue(jt, C.DRMAA_JOB_NAME)
 }
 
 // SetJoinFiles sets that the error and output files of the job have to be
@@ -1412,7 +1556,7 @@ func (jt *JobTemplate) SetJoinFiles(join bool) error {
 
 // JoinFiles returns if join files is set in the job template.
 func (jt *JobTemplate) JoinFiles() (bool, error) {
-	val, err := getStringValue(jt.jt, C.DRMAA_JOIN_FILES)
+	val, err := getStringValue(jt, C.DRMAA_JOIN_FILES)
 	if err != nil {
 		return false, err
 	}
@@ -1424,7 +1568,7 @@ func (jt *JobTemplate) JoinFiles() (bool, error) {
 
 // SetTransferFiles sets the file transfer mode in the job template.
 func (jt *JobTemplate) SetTransferFiles(mode FileTransferMode) error {
-	if jt.jt != nil {
+	if jt != nil && jt.jt != nil {
 		var ftm string
 		if mode.InputStream {
 			ftm += "i"
@@ -1448,7 +1592,7 @@ func (jt *JobTemplate) SetTransferFiles(mode FileTransferMode) error {
 // TransferFiles returns the FileTransferModes set in the job template.
 func (jt *JobTemplate) TransferFiles() (FileTransferMode, error) {
 	if jt != nil && jt.jt != nil {
-		val, err := getStringValue(jt.jt, C.DRMAA_TRANSFER_FILES)
+		val, err := getStringValue(jt, C.DRMAA_TRANSFER_FILES)
 		if err != nil {
 			var ftm FileTransferMode
 			return ftm, err
@@ -1484,7 +1628,7 @@ func (jt *JobTemplate) SetDeadlineTime(deadline time.Duration) error {
 // Unsupported in Grid Engine.
 func (jt *JobTemplate) parseDuration(field string) (defaultDuration time.Duration, err error) {
 	if jt != nil && jt.jt != nil {
-		val, err := getStringValue(jt.jt, field)
+		val, err := getStringValue(jt, field)
 		if err != nil {
 			return defaultDuration, err
 		}

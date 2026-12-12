@@ -70,6 +70,8 @@ func main() {
 		fmt.Printf("Error during job submission: %s\n", errRun)
 		return
 	}
+	// do not leave the sleep job behind
+	defer s.TerminateJob(jobID)
 
 	/* wait actively until job is running */
 	for {
@@ -77,6 +79,10 @@ func main() {
 			fmt.Println("status is: ", ps)
 			if ps == drmaa.PsRunning {
 				break
+			}
+			if ps == drmaa.PsDone || ps == drmaa.PsFailed {
+				fmt.Println("Job finished before it was seen running")
+				return
 			}
 		} else {
 			fmt.Printf("Error during job status query: %s\n", errPS)
