@@ -76,7 +76,9 @@ func main() {
 		return
 	}
 
-	for ps != drmaa.PsRunning && errPS == nil {
+	// stop also when the job is already finished, it may be done before it
+	// was seen running
+	for ps != drmaa.PsRunning && ps != drmaa.PsDone && ps != drmaa.PsFailed && errPS == nil {
 		fmt.Println("status is: ", ps)
 		time.Sleep(time.Millisecond * 500)
 		ps, errPS = s.JobPs(jobID)
@@ -89,6 +91,11 @@ func main() {
 		return
 	}
 
-	fmt.Printf("Job exited with exit code: %d\n", jinfo.ExitStatus())
+	if jinfo.HasExited() {
+		fmt.Printf("Job exited with exit code: %d\n", jinfo.ExitStatus())
+	} else {
+		fmt.Printf("Job did not exit normally (signaled: %t, aborted: %t)\n",
+			jinfo.HasSignaled(), jinfo.HasAborted())
+	}
 	fmt.Printf("Resource consumption by the job: %v\n", jinfo.ResourceUsage())
 }

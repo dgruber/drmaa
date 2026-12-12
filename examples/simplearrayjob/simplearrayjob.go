@@ -58,7 +58,7 @@ func main() {
 	jt.SetRemoteCommand("sleep")
 	jt.SetArg("1")
 
-	// submit 50 instances of the sleep binary (which sleeps
+	// submit 51 instances of the sleep binary (which sleeps
 	// always 1 second) as array job tasks: 1, 3, 5, 7, 9, 11, ..., 101
 	jobIDs, errRun := s.RunBulkJobs(&jt, 1, 101, 2)
 	if errRun != nil {

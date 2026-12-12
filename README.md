@@ -22,6 +22,53 @@ available in version 2. DRMAA2 provides more functionality around cluster monito
 and job session management. DRMAA and DRMAA2 are not compatible hence it is expected
 that both libraries are co-existing for a while. The Go DRMAA2 can be found [here](https://github.com/dgruber/drmaa2os).
 
+## Behaviour changes since v1.0.0 ##
+
+The following bug fixes change what existing programs observe. No function
+signature changed. Tested with Open Cluster Scheduler 9.0.14 and 9.1.8.
+
+* `JobInfo.HasAborted()` now reports `drmaa_wifaborted()`. It used to return
+  the value of `HasSignaled()`. With Open Cluster Scheduler:
+
+  | Job ended by                              | `HasSignaled()` | `HasAborted()` before | `HasAborted()` now |
+  |-------------------------------------------|-----------------|-----------------------|--------------------|
+  | normal exit                               | false           | false                 | false              |
+  | `TerminateJob()` / qdel while running     | false           | false                 | **true**           |
+  | `TerminateJob()` / qdel while pending     | false           | no JobInfo, see below | **true**           |
+  | a signal (`kill -9`, `h_rt` limit, ...)   | true            | **true**              | **false**          |
+
+  Code which used `HasAborted()` to detect jobs killed by a signal has to
+  use `HasSignaled()`.
+* `Session.Wait()` returns the `JobInfo` together with the `NoRusage` error
+  for a job without resource usage (a job deleted while pending). It used to
+  return an empty `JobInfo`, and the job could not be waited for again.
+  Code which checks `err != nil` first behaves as before.
+* `JobTemplate.SetStartTime()` writes the DRMAA date format
+  (`YYYY/MM/DD hh:mm:ss`, local time) instead of seconds since Epoch, which
+  the DRM rejected at submission time. `StartTime()` reads both forms.
+* `SetArgs()`, `SetEnv()` and `SetEmail()` with an empty slice clear the
+  attribute. They used to keep the previous values.
+* Job IDs with blanks, `,`, `*` or control characters are rejected with
+  `InvalidArgument` by `JobPs()`, `Wait()`, `Control()` (and the
+  `TerminateJob()`, `SuspendJob()`, ... helpers) and `Synchronize()`.
+  libdrmaa used to act on the leading number only (`"12,13"` is job 12).
+* `Control()` with an unknown action returns `InvalidArgument` instead of
+  suspending the job.
+* `SetNativeSpecification()` rejects line breaks, vertical tabs and form
+  feeds (they make libdrmaa of Grid Engine overflow a buffer). Setters
+  reject strings with NUL bytes, which used to be cut silently.
+* `RunBulkJobs()` returns an error together with the job IDs read so far if
+  the job ID list cannot be read completely.
+* Job template values longer than 1024 bytes are read back completely.
+* Errors without a diagnosis text from libdrmaa carry the standard error
+  text; unknown error codes are reported as `InternalError`. `StrError()`
+  of an unknown ID no longer returns the text for success.
+* gestatus: `JobArgs()`, `MailAdresses()` and the `Destination*()` lists no
+  longer start with empty entries, and `GetClusterJobs()` also returns
+  pending jobs. Accessors which were empty with Open Cluster Scheduler 9.x
+  (hard requests, parallel environment range, job type flags, resource
+  usage, time stamps) return the values now.
+
 ## Compilation ##
 
 First download the package:
