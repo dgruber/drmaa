@@ -1146,7 +1146,9 @@ func setNameValue(jt *C.drmaa_job_template_t, name string, value string) error {
 
 // getStringValue returns the value of a job template attribute. The DRMAA
 // library cuts values to the buffer size without an error, so a value
-// which fills the buffer is read again with a larger one.
+// which fills the buffer is read again with a larger one. Grid Engine
+// fills size characters, libraries based on drmaa-utils (SLURM, Torque)
+// size-1 characters plus the terminator, so both count as full.
 func getStringValue(jt *JobTemplate, name string) (string, error) {
 	if jt == nil || jt.jt == nil {
 		ce := makeError("No job template", errorID[C.DRMAA_ERRNO_INVALID_JOB])
@@ -1158,7 +1160,7 @@ func getStringValue(jt *JobTemplate, name string) (string, error) {
 
 	for size := stringSize; ; size *= 2 {
 		value, err := getAttribute(jt.jt, n, size)
-		if err != nil || C.size_t(len(value)) < size || size >= maxValueSize {
+		if err != nil || C.size_t(len(value)) < size-1 || size >= maxValueSize {
 			return value, err
 		}
 	}
@@ -1321,7 +1323,8 @@ func getVectorAttributeValues(jt *C.drmaa_job_template_t, name *C.char, size C.s
 	attributes = make([]string, 0, 16)
 	for C.drmaa_get_next_attr_value(values, value, size) == C.DRMAA_ERRNO_SUCCESS {
 		v := C.GoString(value)
-		if C.size_t(len(v)) >= size {
+		// see getStringValue for why size-1 counts as full
+		if C.size_t(len(v)) >= size-1 {
 			truncated = true
 		}
 		attributes = append(attributes, v)
