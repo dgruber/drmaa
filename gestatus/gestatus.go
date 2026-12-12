@@ -74,15 +74,18 @@ func convertQstatJobToJob(qsj geparser.QstatJob) (job Job) {
 
 // GetClusterJobs performs internally a job status call (qstat)
 // to the cluster to get more detailed information about the job
-// status then what plain DRMAA offers.
+// status then what plain DRMAA offers. It contains the running and
+// the pending jobs qstat lists, which are by default the jobs of the
+// calling user. Array jobs are listed once per running task.
 func GetClusterJobs() (clusterjobs ClusterJobs, err error) {
-	if cjs, err := geparser.GetClusterJobsStatus(); err == nil {
-		if cjs.JobList != nil {
-			clusterjobs.jobs = cjs.JobList
-		}
-		return clusterjobs, nil
+	cjs, err := geparser.GetClusterJobsStatus()
+	if err != nil {
+		return clusterjobs, err
 	}
-	return clusterjobs, err
+	if len(cjs.JobList)+len(cjs.PendingJobList) > 0 {
+		clusterjobs.jobs = append(cjs.JobList, cjs.PendingJobList...)
+	}
+	return clusterjobs, nil
 }
 
 // AllJobs returns a new slice of jobs found in the cluster by qstat.
@@ -108,7 +111,9 @@ type JobStatus struct {
 }
 
 // GetJob performs qstat -xml -j <jobid> and returns a JobStatus
-// object for this job.
+// object for this job. jobid is a job number or the "<job>.<task>" ID
+// of an array job task; for the latter all tasks of the job are
+// returned. A job unknown to the cluster gives a drmaa.InvalidJob error.
 func GetJob(jobid string) (jobstat JobStatus, err error) {
 	js, err := geparser.GetJobStatusByID(jobid)
 	if err != nil {
@@ -242,6 +247,8 @@ func (js *JobStatus) RunTime() time.Duration {
 }
 
 // TaskStartTime is the start time of a specific task of the job (for array jobs).
+// taskID is the zero based position in the list of started tasks, not the
+// array task number.
 func (js *JobStatus) TaskStartTime(taskID int) time.Time {
 	return geparser.GetTaskStartTime(&js.js, taskID)
 }
@@ -301,7 +308,7 @@ func (js *JobStatus) HardRequests() ([]string, []string) {
 }
 
 func (js *JobStatus) gdilQueueNames(what string, task int) []string {
-	qil := make([]string, 16)
+	qil := make([]string, 0, 16)
 
 	gdil := geparser.GetGDIL(&js.js, task)
 
@@ -331,7 +338,7 @@ func (js *JobStatus) DestinationQueueInstanceList() []string {
 }
 
 // DestinationQueueInstanceListOfTask returns the queue instances of a particular
-// array job task.
+// array job task. task is the zero based position in the list of started tasks.
 func (js *JobStatus) DestinationQueueInstanceListOfTask(task int) []string {
 	return js.gdilQueueNames("QueueName", task)
 }
@@ -348,7 +355,8 @@ func (js *JobStatus) DestinationHostList() []string {
 }
 
 // DestinationHostListOfTask returns all hosts a parallel array job
-// task is running on.
+// task is running on. task is the zero based position in the list of
+// started tasks.
 func (js *JobStatus) DestinationHostListOfTask(task int) []string {
 	return js.gdilQueueNames("HostName", task)
 }
@@ -386,7 +394,8 @@ func (js *JobStatus) ParallelEnvironmentStep() int64 {
 }
 
 // ResourceUsage returns the measurements of resource consumption
-// by the processes of a job.
+// by the processes of a job. task is the zero based position in the
+// list of started tasks.
 func (js *JobStatus) ResourceUsage(task int) ([]string, []string) {
 	return geparser.GetUsageList(&js.js, task)
 }

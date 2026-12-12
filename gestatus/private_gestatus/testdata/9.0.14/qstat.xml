@@ -1,0 +1,140 @@
+<?xml version='1.0'?>
+<job_info  xmlns:xsd="https://github.com/hpc-gridware/clusterscheduler/raw/master/source/dist/util/resources/schemas/qstat/qstat.xsd">
+  <queue_info>
+    <job_list state="running">
+      <JB_job_number>3</JB_job_number>
+      <JAT_prio>0.45617</JAT_prio>
+      <JB_name>scriptjob</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>r</state>
+      <JAT_start_time>2026-12-11T07:52:51.423052</JAT_start_time>
+      <queue_name>all.q@drmaarev-9014</queue_name>
+      <slots>1</slots>
+    </job_list>
+    <job_list state="running">
+      <JB_job_number>4</JB_job_number>
+      <JAT_prio>0.50500</JAT_prio>
+      <JB_name>sleep</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>r</state>
+      <JAT_start_time>2026-12-11T07:52:51.424553</JAT_start_time>
+      <queue_name>all.q@drmaarev-9014</queue_name>
+      <slots>1</slots>
+      <tasks>1</tasks>
+    </job_list>
+    <job_list state="running">
+      <JB_job_number>4</JB_job_number>
+      <JAT_prio>0.50500</JAT_prio>
+      <JB_name>sleep</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>r</state>
+      <JAT_start_time>2026-12-11T07:52:51.424686</JAT_start_time>
+      <queue_name>all.q@drmaarev-9014</queue_name>
+      <slots>1</slots>
+      <tasks>2</tasks>
+    </job_list>
+    <job_list state="running">
+      <JB_job_number>4</JB_job_number>
+      <JAT_prio>0.50500</JAT_prio>
+      <JB_name>sleep</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>r</state>
+      <JAT_start_time>2026-12-11T07:52:51.425387</JAT_start_time>
+      <queue_name>all.q@drmaarev-9014</queue_name>
+      <slots>1</slots>
+      <tasks>3</tasks>
+    </job_list>
+    <job_list state="running">
+      <JB_job_number>9</JB_job_number>
+      <JAT_prio>0.50500</JAT_prio>
+      <JB_name>sleep</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>r</state>
+      <JAT_start_time>2026-12-11T07:52:51.432548</JAT_start_time>
+      <queue_name>all.q@drmaarev-9014</queue_name>
+      <slots>1</slots>
+    </job_list>
+    <job_list state="running">
+      <JB_job_number>10</JB_job_number>
+      <JAT_prio>0.50500</JAT_prio>
+      <JB_name>sleep</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>r</state>
+      <JAT_start_time>2026-12-11T07:52:51.434466</JAT_start_time>
+      <queue_name>all.q@drmaarev-9014</queue_name>
+      <slots>1</slots>
+    </job_list>
+    <job_list state="running">
+      <JB_job_number>12</JB_job_number>
+      <JAT_prio>0.60500</JAT_prio>
+      <JB_name>sleep</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>r</state>
+      <JAT_start_time>2026-12-11T07:53:24.749521</JAT_start_time>
+      <queue_name>all.q@drmaarev-9014</queue_name>
+      <slots>2</slots>
+    </job_list>
+    <job_list state="running">
+      <JB_job_number>13</JB_job_number>
+      <JAT_prio>0.60500</JAT_prio>
+      <JB_name>sleep</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>r</state>
+      <JAT_start_time>2026-12-11T07:53:24.751443</JAT_start_time>
+      <queue_name>all.q@drmaarev-9014</queue_name>
+      <slots>4</slots>
+    </job_list>
+    <job_list state="running">
+      <JB_job_number>15</JB_job_number>
+      <JAT_prio>0.50500</JAT_prio>
+      <JB_name>sleep</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>r</state>
+      <JAT_start_time>2026-12-11T07:53:24.754602</JAT_start_time>
+      <queue_name>all.q@drmaarev-9014</queue_name>
+      <slots>1</slots>
+    </job_list>
+    <job_list state="running">
+      <JB_job_number>19</JB_job_number>
+      <JAT_prio>0.50500</JAT_prio>
+      <JB_name>binjob</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>r</state>
+      <JAT_start_time>2026-12-11T07:55:12.339952</JAT_start_time>
+      <queue_name>all.q@drmaarev-9014</queue_name>
+      <slots>1</slots>
+    </job_list>
+  </queue_info>
+  <job_info>
+    <job_list state="pending">
+      <JB_job_number>20</JB_job_number>
+      <JAT_prio>0.50500</JAT_prio>
+      <JB_name>a%lt;b&gt;&amp;c</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>qw</state>
+      <JAT_submission_time>2026-12-11T07:55:12.340219</JAT_submission_time>
+      <queue_name></queue_name>
+      <slots>1</slots>
+    </job_list>
+    <job_list state="pending">
+      <JB_job_number>7</JB_job_number>
+      <JAT_prio>0.00000</JAT_prio>
+      <JB_name>sleep</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>hqw</state>
+      <JAT_submission_time>2026-12-11T07:52:51.428877</JAT_submission_time>
+      <queue_name></queue_name>
+      <slots>1</slots>
+    </job_list>
+    <job_list state="pending">
+      <JB_job_number>14</JB_job_number>
+      <JAT_prio>0.00000</JAT_prio>
+      <JB_name>sleep</JB_name>
+      <JB_owner>root</JB_owner>
+      <state>qw</state>
+      <JAT_submission_time>2026-12-11T07:53:24.752179</JAT_submission_time>
+      <queue_name></queue_name>
+      <slots>1</slots>
+    </job_list>
+  </job_info>
+</job_info>
