@@ -2,7 +2,6 @@ go-drmaa
 ========
 [![GoDoc](http://img.shields.io/badge/godoc-reference-blue.svg)](http://godoc.org/github.com/dgruber/drmaa)
 [![Apache V2 License](http://img.shields.io/badge/license-BSD-blue.svg)](https://github.com/dgruber/drmaa/blob/master/COPYING)
-[![Go Report Card](http://goreportcard.com/badge/github.com/dgruber/drmaa)](https://goreportcard.com/report/github.com/dgruber/drmaa)
 
 Submit, watch and control cluster jobs from Go. go-drmaa talks to the
 cluster scheduler through its [DRMAA](http://drmaa.org) C library
